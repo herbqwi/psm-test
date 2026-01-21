@@ -1,0 +1,17 @@
+{
+  "name": "print-server",
+  "version": "1.0.0",
+  "description": "Bun Print Server for Raspberry Pi - handles print jobs from tablet devices over local network",
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "dev": "bun --watch run src/index.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "dependencies": {
+    "jimp": "^1.6.0",
+    "sharp": "^0.34.5"
+  }
+}
