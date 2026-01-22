@@ -1,28 +1,29 @@
-# ESC/POS Print Server - Multiple Strategies for Rongta RP-330
+# Rongta RP330 Print Server
 
-This server provides **7 different printing strategies** for testing and finding the best approach to print large images on ESC/POS thermal printers like the **Rongta RP-330**.
+A high-performance ESC/POS print server optimized for the **Rongta RP330** thermal printer. This server provides **8 different printing methods** to handle large images that would otherwise fail due to buffer overflow issues.
 
 ## The Problem
 
-When printing large receipt images (>100KB) to ESC/POS printers, common issues include:
-- **Buffer overflow**: Printer can't keep up with data transmission
-- **Partial prints**: Image cuts off partway through
-- **Corrupted output**: Garbled or missing sections
-- **Timing issues**: Connection closes before print completes
+Thermal printers like the RP330 have limited input buffers. When printing large images (>50KB), the standard approach of sending all data at once causes:
+- Partial prints (image cuts off mid-way)
+- Printer hangs
+- Buffer overflow errors
+- Corrupted output
 
 ## The Solution
 
-We've implemented **7 different strategies**, each using a different approach to handle these issues. Test each one to find what works best for your printer.
+This server implements multiple printing strategies, each designed to work around different printer limitations:
 
-## Printer Specifications (Rongta RP-330)
-
-| Specification | Value |
-|--------------|-------|
-| Print width | 72mm (576 dots at 203 DPI) |
-| Resolution | 203 DPI (8 dots/mm) |
-| Buffer size | 1MB (page mode) |
-| Connection | USB, Serial, Ethernet |
-| Dot density | 576 or 384 dots/line |
+| Method | Approach | Best For |
+|--------|----------|----------|
+| **1** | Chunked GS v 0 with delays | **RECOMMENDED** - Works for most large images |
+| **2** | Line-by-line ESC * column mode | Alternative approach, line-by-line |
+| **3** | Page mode (1MB buffer) | Very large images using printer's page buffer |
+| **4** | GS ( L graphics command | Modern printers with updated firmware |
+| **5** | Ultra-safe streaming | Very conservative, for problematic printers |
+| **6** | Micro-chunking (1-4 rows) | Most reliable but slowest |
+| **7** | Floyd-Steinberg + reduced width | Better quality with smaller data |
+| **8** | Packet-sized transmission | Network-optimized chunk sizes |
 
 ## Quick Start
 
@@ -30,193 +31,167 @@ We've implemented **7 different strategies**, each using a different approach to
 # Install dependencies
 bun install
 
-# Start the HTTP server
+# Start the server
 bun run start
 
-# Or test a specific strategy directly
-bun run src/test-print.ts 1 ./print_1768816470134_2woito.png
+# Test printing (in another terminal)
+bun run test-print.ts receipt.png 1
 ```
 
-## Strategies Overview
+## API Endpoints
 
-| # | Strategy | Description | Best For |
-|---|----------|-------------|----------|
-| **1** | Chunked GS v 0 | Splits image into horizontal strips | Large images, reliable |
-| **1a** | Chunked GS v 0 (Alt) | Single command, chunked transmission | Moderate images |
-| **2** | ESC * Bit Image | Line-by-line printing (24-dot bands) | Maximum compatibility |
-| **3** | escpos Library | Uses mature npm library | Easy integration |
-| **3a** | escpos Manual | Library with manual bitmap | More control |
-| **4** | Custom Encoder | Custom encoder with dithering options | Fine-tuned control |
-| **5** | Row-by-Row | Aggressive flow control (64-row batches) | Large images |
-| **5u** | Ultra Conservative | Single row at a time | Problem printers |
-| **6** | Downloaded Graphics | GS ( L - stores in printer memory | Advanced printers |
-| **7** | Micro-Chunked | Very small chunks (32 rows) | Troublesome connections |
-
-## HTTP API
-
-### Endpoints
-
-```
-POST /print-image-1   - Chunked GS v 0 (strips)
-POST /print-image-1a  - Chunked GS v 0 (single command)
-POST /print-image-2   - ESC * bit image (line by line)
-POST /print-image-3   - escpos npm library
-POST /print-image-3a  - escpos with manual bitmap
-POST /print-image-4   - Custom encoder with dithering
-POST /print-image-5   - Row-by-row (64-row batches)
-POST /print-image-5u  - Ultra-conservative (single row)
-POST /print-image-6   - Downloaded graphics (GS ( L)
-POST /print-image-7   - Column format / Micro-chunked
-
-GET  /health          - Server health check
-GET  /info/:filename  - Get image info
+### Health Check
+```bash
+GET /health
 ```
 
-### Usage
+### Print Methods
+
+All print endpoints accept POST requests with image data:
 
 ```bash
-# With JSON body
-curl -X POST http://localhost:3000/print-image-1 \
-  -H "Content-Type: application/json" \
-  -d '{"imagePath": "./print_1768816470134_2woito.png"}'
+# Method 1: Chunked GS v 0 (RECOMMENDED)
+POST /print-image-1?chunkHeight=64&delay=50
 
-# With form data
-curl -X POST http://localhost:3000/print-image-1 \
-  -F "imagePath=./print_1768816470134_2woito.png"
+# Method 2: Line-by-line ESC *
+POST /print-image-2?delay=10
 
-# Health check
-curl http://localhost:3000/health
+# Method 3: Page mode
+POST /print-image-3?chunkHeight=256
+
+# Method 4: GS ( L graphics
+POST /print-image-4?chunkHeight=128
+
+# Method 5: Ultra-safe streaming
+POST /print-image-5?bps=4096
+
+# Method 6: Micro-chunking
+POST /print-image-6?rows=4&delay=20
+
+# Method 7: Floyd-Steinberg optimized
+POST /print-image-7?width=512&chunkHeight=48
+
+# Method 8: Packet-sized
+POST /print-image-8?packetSize=1024&delay=5
 ```
 
-### Response
-
-```json
-{
-  "success": true,
-  "strategy": "1-chunked-gsv0",
-  "duration": 3542,
-  "imageInfo": {
-    "width": 576,
-    "height": 1200,
-    "fileSize": 125000
-  },
-  "stripCount": 5,
-  "totalBytes": 87264
-}
-```
-
-## Command Line Testing
+### Example Usage
 
 ```bash
-# Test strategy 1
-bun run src/test-print.ts 1
+# Using curl
+curl -X POST http://localhost:3006/print-image-1 \
+  -H "Content-Type: image/png" \
+  --data-binary @receipt.png
 
-# Test strategy 5 with custom image
-bun run src/test-print.ts 5 ./my-receipt.png
+# With custom parameters
+curl -X POST "http://localhost:3006/print-image-1?chunkHeight=32&delay=100" \
+  -H "Content-Type: image/png" \
+  --data-binary @large-receipt.png
 
-# Test ALL strategies sequentially
-bun run src/test-print.ts all ./print_1768816470134_2woito.png
-
-# Show help
-bun run src/test-print.ts --help
+# Using form data
+curl -X POST http://localhost:3006/print-image-1 \
+  -F "image=@receipt.png"
 ```
 
 ## Configuration
 
-### Environment Variables
+Edit `src/index.ts` to change printer settings:
 
-```bash
-PRINTER_IP=192.168.1.30    # Printer IP address (default: 192.168.1.30)
-PRINTER_PORT=9100          # Printer port (default: 9100)
+```typescript
+const PRINTER_IP = "192.168.1.30";    // Your printer's IP
+const PRINTER_PORT = 9100;             // ESC/POS port (usually 9100)
+const PRINTER_WIDTH_PX = 576;          // 576 for 80mm, 384 for 58mm
 ```
 
-### Example
+### Query Parameters
 
+| Parameter | Methods | Default | Description |
+|-----------|---------|---------|-------------|
+| `chunkHeight` | 1,3,4,7 | 64 | Lines per chunk |
+| `delay` | 1,2,6,8 | 50 | Delay between chunks (ms) |
+| `bps` | 5 | 4096 | Bytes per second throttle |
+| `rows` | 6 | 4 | Rows per micro-chunk |
+| `width` | 7 | 512 | Target image width |
+| `packetSize` | 8 | 1024 | Network packet size |
+
+## Testing & Diagnostics
+
+### Test All Methods
 ```bash
-PRINTER_IP=192.168.1.100 bun run start
-PRINTER_IP=192.168.1.100 bun run src/test-print.ts 1
+# Test a specific method
+bun run test-print.ts receipt.png 1
+
+# Test all methods
+bun run test-print.ts receipt.png all
+
+# Test methods 1-4
+bun run test-print.ts receipt.png 1-4
+
+# With custom options
+bun run test-print.ts receipt.png 1 --chunkHeight=32 --delay=100
 ```
 
-## Strategy Details
+### Run Diagnostics
+```bash
+# Run all diagnostics
+bun run diagnose
 
-### Strategy 1: Chunked GS v 0 (Recommended Start)
+# Test specific aspects
+bun run diagnose-printer.ts connection
+bun run diagnose-printer.ts buffer
+bun run diagnose-printer.ts timing
+```
 
-Splits the image into horizontal strips (default 256 rows) and sends each with its own GS v 0 command. Adds delays between strips to prevent buffer overflow.
+The diagnostic tool will:
+1. Test connection to printer
+2. Query printer status
+3. Find maximum buffer size
+4. Determine optimal timing between chunks
+5. Provide specific recommendations
 
-**Parameters:**
-- `stripHeight`: 256 (rows per strip)
-- `delayBetweenStrips`: 100ms
-- `chunkSize`: 4096 bytes
+## CLI Usage
 
-### Strategy 2: ESC * Bit Image
+Print directly from command line:
 
-Uses the classic ESC * command to print in 24-dot high bands. Very compatible but slower.
+```bash
+# Print using method 1
+bun run src/index.ts receipt.png 1
 
-**Parameters:**
-- `mode`: "24-dot-single" (or "8-dot-single", "8-dot-double", "24-dot-double")
-- `delayPerBand`: 20ms
-
-### Strategy 3: escpos Library
-
-Uses the popular `escpos` npm library which handles many printer quirks internally.
-
-**Parameters:**
-- `density`: "d24" (or "s8", "d8", "s24")
-
-### Strategy 4: Custom Encoder
-
-Full control over encoding with multiple dithering options.
-
-**Parameters:**
-- `ditheringMethod`: "atkinson" (or "floyd-steinberg", "bayer", "threshold")
-- `chunkSize`: 2048 bytes
-- `delayBetweenChunks`: 15ms
-
-### Strategy 5: Row-by-Row
-
-Sends image in batches of rows with configurable delays.
-
-**Parameters:**
-- `rowBatchSize`: 64 rows (or 1 for ultra-conservative)
-- `delayPerBatch`: 50ms
-
-### Strategy 6: Downloaded Graphics
-
-Uses GS ( L to store graphics in printer memory before printing. Separates data transfer from printing.
-
-**Note:** May not be supported on all printers.
-
-### Strategy 7: Micro-Chunked
-
-Sends very small chunks (32 rows) for maximum compatibility with problematic connections.
+# Print using method 5
+bun run src/index.ts receipt.png 5
+```
 
 ## Troubleshooting
 
-### Image cuts off partway
+### Image cuts off partway through
+- **Try**: Lower `chunkHeight` (e.g., `?chunkHeight=32`)
+- **Try**: Increase `delay` (e.g., `?delay=100`)
+- **Try**: Method 5 with lower `bps` (e.g., `?bps=2048`)
+- **Try**: Method 6 (micro-chunking)
 
-1. Try **Strategy 5** (row-by-row) with increased delays
-2. Try **Strategy 5u** (ultra-conservative)
-3. Reduce `stripHeight` in Strategy 1
+### Printer doesn't respond
+- Check IP address and port in config
+- Ensure printer is on the same network
+- Try: `bun run diagnose-printer.ts connection`
 
-### Garbled output
+### Poor print quality
+- **Try**: Method 7 with Floyd-Steinberg dithering
+- **Try**: Reduce image width (e.g., `?width=512`)
+- Check printer paper and head
 
-1. Check image width is exactly 576 pixels
-2. Try different dithering methods in Strategy 4
-3. Ensure printer is initialized (ESC @)
-
-### Connection issues
-
-1. Verify printer IP and port
-2. Check network connectivity: `ping 192.168.1.30`
-3. Try longer timeout values
-
-### Slow printing
-
-1. Use Strategy 1 or 4 with larger chunk sizes
-2. Reduce delays if printer can handle it
-3. Check network speed
+### Very slow printing
+- **Try**: Increase `chunkHeight` (if stable)
+- **Try**: Reduce `delay`
+- **Try**: Method 8 with larger `packetSize`
 
 ## Technical Details
+
+### Rongta RP330 Specifications
+- **Paper width**: 80mm (576 dots) or 58mm (384 dots)
+- **Resolution**: 203 DPI
+- **Page mode buffer**: ~1MB
+- **Interface**: USB, Serial, Ethernet (port 9100)
+- **ESC/POS compatible**
 
 ### ESC/POS Commands Used
 
@@ -224,45 +199,51 @@ Sends very small chunks (32 rows) for maximum compatibility with problematic con
 |---------|-------------|
 | `ESC @` | Initialize printer |
 | `GS v 0` | Print raster bit image |
-| `ESC *` | Print bit image (column format) |
-| `GS ( L` | Define/print downloaded graphics |
-| `GS * / GS /` | Define/print downloadable bit image |
-| `ESC d` | Feed n lines |
+| `ESC *` | Bit image column mode |
+| `ESC L` | Enter page mode |
+| `GS ( L` | Graphics command (modern) |
+| `ESC d n` | Feed n lines |
 | `GS V` | Cut paper |
 
-### Image Processing
+### Image Processing Pipeline
 
-1. **Resize**: Scale to 576 pixels wide (72mm at 203 DPI)
-2. **Grayscale**: Convert to grayscale
-3. **Sharpen**: Apply sharpening for clarity
-4. **Gamma correction**: Adjust for thermal printing
-5. **Dithering**: Convert to 1-bit using Atkinson/Floyd-Steinberg
-6. **Bit packing**: Pack 8 pixels per byte
+1. **Resize**: Scale to printer width (576px for 80mm)
+2. **Sharpen**: Enhance edges for thermal printing
+3. **Gamma correction**: Adjust for thermal response
+4. **Grayscale**: Convert to single channel
+5. **Normalize**: Stretch contrast
+6. **Dithering**: Convert to 1-bit (Atkinson or Floyd-Steinberg)
+7. **Pack bits**: Convert to ESC/POS format (8 pixels per byte)
 
-## Files Structure
+### Buffer Management
+
+The key to printing large images is proper chunking:
 
 ```
-src/
-├── index.ts                          # HTTP server
-├── test-print.ts                     # Command-line test script
-├── utils/
-│   ├── image-processing.ts           # Image processing utilities
-│   └── printer-connection.ts         # Printer connection utilities
-└── strategies/
-    ├── strategy-1-chunked-gsv0.ts    # Chunked GS v 0
-    ├── strategy-2-esc-star.ts        # ESC * bit image
-    ├── strategy-3-escpos-lib.ts      # escpos library
-    ├── strategy-4-esc-pos-encoder.ts # Custom encoder
-    ├── strategy-5-row-by-row.ts      # Row-by-row
-    ├── strategy-6-downloaded-graphics.ts # Downloaded graphics
-    └── strategy-7-column-format.ts   # Column format
+Image Height: 1000 lines
+Chunk Height: 64 lines
+Total Chunks: 16
+
+For each chunk:
+  1. Build GS v 0 header (8 bytes)
+  2. Pack chunk data (width_bytes × chunk_height)
+  3. Send to printer
+  4. Wait (delay_ms)
+  5. Repeat
 ```
 
-## Dependencies
+## Project Structure
 
-- `sharp`: Image processing
-- `escpos` + `escpos-network`: ESC/POS library
-- `bun`: Runtime
+```
+anh/
+├── src/
+│   └── index.ts           # Main server with all print methods
+├── test-print.ts          # Test script for all methods
+├── diagnose-printer.ts    # Diagnostic tool
+├── package.json
+├── tsconfig.json
+└── README.md
+```
 
 ## License
 
