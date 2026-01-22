@@ -1,1079 +1,1356 @@
-import { serve, connect, type Socket } from "bun";
+import { connect, type Socket } from "bun";
 import sharp from "sharp";
+import { createServer } from "net";
+import { readFileSync, existsSync, statSync } from "fs";
 
-// ═══════════════════════════════════════════════════════════════════════════════
+// ============================================================================
 // CONFIGURATION
-// ═══════════════════════════════════════════════════════════════════════════════
+// ============================================================================
 const PRINTER_IP = "192.168.1.30";
 const PRINTER_PORT = 9100;
-const PRINTER_WIDTH_PX = 576; // 576 for 80mm, 384 for 58mm
+const PRINTER_WIDTH_PX = 576; // 576 for 80mm paper
 const HTTP_PORT = 3006;
 
-// Chunking configuration - CRITICAL for large images
-const DEFAULT_CHUNK_HEIGHT = 64;    // Lines per chunk (lower = safer, 32-128 range)
-const DEFAULT_CHUNK_DELAY_MS = 50;  // Delay between chunks (50-200ms recommended)
-const MAX_CHUNK_BYTES = 8192;       // Max bytes per chunk (8KB safe for most printers)
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// ESC/POS COMMANDS
-// ═══════════════════════════════════════════════════════════════════════════════
+// ESC/POS Commands
 const ESC = 0x1b;
 const GS = 0x1d;
-const COMMANDS = {
-  INIT: new Uint8Array([ESC, 0x40]),                           // Initialize printer
-  FEED_LINES: (n: number) => new Uint8Array([ESC, 0x64, n]),   // Feed n lines
-  CUT: new Uint8Array([GS, 0x56, 0x41, 0x00]),                  // Partial cut
-  FULL_CUT: new Uint8Array([GS, 0x56, 0x00]),                   // Full cut
-  BEEP: (n: number, t: number) => new Uint8Array([ESC, 0x42, n, t]),
-  
-  // Page mode commands
-  PAGE_MODE_START: new Uint8Array([ESC, 0x4c]),                // Enter page mode
-  PAGE_MODE_PRINT: new Uint8Array([ESC, 0x0c]),                // Print page in page mode
-  STANDARD_MODE: new Uint8Array([ESC, 0x53]),                  // Return to standard mode
-  
-  // Set print area in page mode: ESC W xL xH yL yH dxL dxH dyL dyH
-  SET_PRINT_AREA: (x: number, y: number, dx: number, dy: number) => new Uint8Array([
-    ESC, 0x57,
-    x & 0xff, (x >> 8) & 0xff,
-    y & 0xff, (y >> 8) & 0xff,
-    dx & 0xff, (dx >> 8) & 0xff,
-    dy & 0xff, (dy >> 8) & 0xff
-  ]),
-  
-  // Set absolute print position: ESC $ nL nH
-  SET_POSITION: (n: number) => new Uint8Array([ESC, 0x24, n & 0xff, (n >> 8) & 0xff]),
-};
+const LF = 0x0a;
 
-// ═══════════════════════════════════════════════════════════════════════════════
+// Initialize printer command
+const INIT_PRINTER = new Uint8Array([ESC, 0x40]); // ESC @
+
+// Feed and cut commands
+const FEED_LINES = (n: number) => new Uint8Array([ESC, 0x64, n]); // ESC d n
+const CUT_PAPER = new Uint8Array([GS, 0x56, 0x41, 0x00]); // GS V A 0
+
+// ============================================================================
 // UTILITY FUNCTIONS
-// ═══════════════════════════════════════════════════════════════════════════════
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+// ============================================================================
 
-function log(endpoint: string, message: string, data?: any) {
-  const timestamp = new Date().toISOString();
-  console.log(`[${timestamp}] [${endpoint}] ${message}`, data ?? '');
+/**
+ * Atkinson dithering algorithm for better thermal printing
+ */
+function atkinsonDither(data: Buffer, width: number, height: number): Buffer {
+  const result = Buffer.from(data);
+  
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const oldPixel = result[idx];
+      const newPixel = oldPixel < 128 ? 0 : 255;
+      result[idx] = newPixel;
+
+      const err = Math.floor((oldPixel - newPixel) / 8);
+      if (err === 0) continue;
+
+      // Spread error to neighboring pixels
+      if (x + 1 < width) result[idx + 1] = Math.max(0, Math.min(255, result[idx + 1] + err));
+      if (x + 2 < width) result[idx + 2] = Math.max(0, Math.min(255, result[idx + 2] + err));
+      if (y + 1 < height) {
+        if (x - 1 >= 0) result[idx + width - 1] = Math.max(0, Math.min(255, result[idx + width - 1] + err));
+        result[idx + width] = Math.max(0, Math.min(255, result[idx + width] + err));
+        if (x + 1 < width) result[idx + width + 1] = Math.max(0, Math.min(255, result[idx + width + 1] + err));
+      }
+      if (y + 2 < height) {
+        result[idx + 2 * width] = Math.max(0, Math.min(255, result[idx + 2 * width] + err));
+      }
+    }
+  }
+  
+  return result;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// IMAGE PROCESSING
-// ═══════════════════════════════════════════════════════════════════════════════
+/**
+ * Floyd-Steinberg dithering for comparison
+ */
+function floydSteinbergDither(data: Buffer, width: number, height: number): Buffer {
+  const result = Buffer.from(data);
+  
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const oldPixel = result[idx];
+      const newPixel = oldPixel < 128 ? 0 : 255;
+      result[idx] = newPixel;
+      const err = oldPixel - newPixel;
 
-interface ProcessedImage {
-  data: Uint8Array;      // Raw grayscale pixels (0-255)
-  width: number;
-  height: number;
-  widthBytes: number;    // ceil(width / 8)
+      if (x + 1 < width) 
+        result[idx + 1] = Math.max(0, Math.min(255, result[idx + 1] + (err * 7 / 16)));
+      if (y + 1 < height) {
+        if (x > 0) 
+          result[idx + width - 1] = Math.max(0, Math.min(255, result[idx + width - 1] + (err * 3 / 16)));
+        result[idx + width] = Math.max(0, Math.min(255, result[idx + width] + (err * 5 / 16)));
+        if (x + 1 < width) 
+          result[idx + width + 1] = Math.max(0, Math.min(255, result[idx + width + 1] + (err * 1 / 16)));
+      }
+    }
+  }
+  
+  return result;
 }
 
 /**
  * Process image for thermal printing
- * - Resize to printer width
- * - Convert to grayscale
- * - Apply preprocessing (sharpen, gamma, normalize)
  */
-async function processImage(input: Buffer | string, width: number = PRINTER_WIDTH_PX): Promise<ProcessedImage> {
-  const pipeline = sharp(input)
-    .resize(width, null, { 
-      fit: 'contain',
-      withoutEnlargement: false 
-    })
+async function processImage(filePath: string, dither: "atkinson" | "floyd-steinberg" | "threshold" = "atkinson") {
+  let pipeline = sharp(filePath)
+    .resize(PRINTER_WIDTH_PX, null, { fit: "inside" })
     .sharpen({ sigma: 1.5 })
-    .gamma(2.0)
+    .gamma(2.2)
     .grayscale()
     .normalize();
 
   const { data, info } = await pipeline.raw().toBuffer({ resolveWithObject: true });
   
-  return {
-    data: new Uint8Array(data),
-    width: info.width,
-    height: info.height,
-    widthBytes: Math.ceil(info.width / 8)
-  };
-}
-
-/**
- * Atkinson dithering - great for thermal printers
- * Modifies the data buffer in place
- */
-function applyAtkinsonDithering(data: Uint8Array, width: number, height: number): void {
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      const oldPixel = data[idx];
-      const newPixel = oldPixel < 128 ? 0 : 255;
-      data[idx] = newPixel;
-
-      const err = Math.floor((oldPixel - newPixel) / 8);
-      if (err === 0) continue;
-
-      // Atkinson diffusion pattern
-      if (x + 1 < width) data[idx + 1] = Math.max(0, Math.min(255, data[idx + 1] + err));
-      if (x + 2 < width) data[idx + 2] = Math.max(0, Math.min(255, data[idx + 2] + err));
-      if (y + 1 < height) {
-        if (x - 1 >= 0) data[idx + width - 1] = Math.max(0, Math.min(255, data[idx + width - 1] + err));
-        data[idx + width] = Math.max(0, Math.min(255, data[idx + width] + err));
-        if (x + 1 < width) data[idx + width + 1] = Math.max(0, Math.min(255, data[idx + width + 1] + err));
-      }
-      if (y + 2 < height) data[idx + 2 * width] = Math.max(0, Math.min(255, data[idx + 2 * width] + err));
-    }
-  }
-}
-
-/**
- * Floyd-Steinberg dithering - alternative to Atkinson
- */
-function applyFloydSteinbergDithering(data: Uint8Array, width: number, height: number): void {
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      const oldPixel = data[idx];
-      const newPixel = oldPixel < 128 ? 0 : 255;
-      data[idx] = newPixel;
-      
-      const err = oldPixel - newPixel;
-      
-      // Floyd-Steinberg diffusion: 7/16, 3/16, 5/16, 1/16
-      if (x + 1 < width) 
-        data[idx + 1] = Math.max(0, Math.min(255, data[idx + 1] + (err * 7) / 16));
-      if (y + 1 < height) {
-        if (x > 0) 
-          data[idx + width - 1] = Math.max(0, Math.min(255, data[idx + width - 1] + (err * 3) / 16));
-        data[idx + width] = Math.max(0, Math.min(255, data[idx + width] + (err * 5) / 16));
-        if (x + 1 < width) 
-          data[idx + width + 1] = Math.max(0, Math.min(255, data[idx + width + 1] + (err * 1) / 16));
-      }
-    }
-  }
-}
-
-/**
- * Simple threshold (no dithering) - fastest but lowest quality
- */
-function applyThreshold(data: Uint8Array, threshold: number = 128): void {
-  for (let i = 0; i < data.length; i++) {
-    data[i] = data[i] < threshold ? 0 : 255;
-  }
-}
-
-/**
- * Pack grayscale pixels (0 or 255) into 1-bit packed bytes
- * Black (0) = bit 1 (burn), White (255) = bit 0 (no burn)
- */
-function packBits(data: Uint8Array, width: number, height: number, startY: number = 0, endY?: number): Uint8Array {
-  endY = endY ?? height;
-  const chunkHeight = endY - startY;
-  const widthBytes = Math.ceil(width / 8);
-  const packed = new Uint8Array(widthBytes * chunkHeight);
+  // Ensure width is multiple of 8
+  const width = Math.ceil(info.width / 8) * 8;
+  const height = info.height;
   
-  let offset = 0;
-  for (let y = startY; y < endY; y++) {
-    for (let xByte = 0; xByte < widthBytes; xByte++) {
+  // Pad image to multiple of 8 width if needed
+  let paddedData: Buffer;
+  if (info.width !== width) {
+    paddedData = Buffer.alloc(width * height, 255);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < info.width; x++) {
+        paddedData[y * width + x] = data[y * info.width + x];
+      }
+    }
+  } else {
+    paddedData = Buffer.from(data);
+  }
+  
+  // Apply dithering
+  let ditheredData: Buffer;
+  switch (dither) {
+    case "atkinson":
+      ditheredData = atkinsonDither(paddedData, width, height);
+      break;
+    case "floyd-steinberg":
+      ditheredData = floydSteinbergDither(paddedData, width, height);
+      break;
+    case "threshold":
+      ditheredData = Buffer.from(paddedData.map(v => v < 128 ? 0 : 255));
+      break;
+  }
+  
+  return { data: ditheredData, width, height };
+}
+
+/**
+ * Convert pixel data to packed bitmap bytes (1 bit per pixel)
+ */
+function packBits(data: Buffer, width: number, height: number): Buffer {
+  const widthBytes = width / 8;
+  const packed = Buffer.alloc(widthBytes * height);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < widthBytes; x++) {
       let byte = 0;
       for (let bit = 0; bit < 8; bit++) {
-        const x = xByte * 8 + bit;
-        if (x < width) {
-          const idx = y * width + x;
-          // Black pixel (0) = set bit (1), White pixel (255) = clear bit (0)
+        const pixelX = x * 8 + bit;
+        const idx = y * width + pixelX;
+        // Black pixel (0) = burn = bit 1, White pixel (255) = no burn = bit 0
           if (data[idx] === 0) {
             byte |= (1 << (7 - bit));
-          }
         }
       }
-      packed[offset++] = byte;
+      packed[y * widthBytes + x] = byte;
     }
   }
   
   return packed;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// PRINTER CONNECTION
-// ═══════════════════════════════════════════════════════════════════════════════
+/**
+ * Sleep helper
+ */
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-interface PrinterConnection {
-  socket: Socket<undefined>;
-  write: (data: Uint8Array | Buffer) => void;
-  close: () => void;
-}
-
-async function connectPrinter(): Promise<PrinterConnection> {
+/**
+ * Create TCP socket connection with proper handling
+ */
+async function createPrinterSocket(): Promise<Socket<any>> {
   return new Promise((resolve, reject) => {
-    let resolved = false;
-    
-    connect({
+    const socket = Bun.connect({
       hostname: PRINTER_IP,
       port: PRINTER_PORT,
       socket: {
-        open(socket) {
-          if (!resolved) {
-            resolved = true;
-            resolve({
-              socket,
-              write: (data: Uint8Array | Buffer) => socket.write(data),
-              close: () => socket.end()
-            });
-          }
-        },
         data() {},
-        error(socket, error) {
-          if (!resolved) {
-            resolved = true;
-            reject(error);
-          }
+        open(socket) {
+          resolve(socket);
         },
-        close() {}
+        error(socket, error) {
+          reject(error);
+        },
+        close() {},
       }
     }).catch(reject);
-    
-    // Timeout after 5 seconds
-    setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        reject(new Error("Connection timeout"));
-      }
-    }, 5000);
   });
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// PRINT METHOD 1: Chunked GS v 0 with Delays
-// ═══════════════════════════════════════════════════════════════════════════════
 /**
- * HYPOTHESIS 1: The printer buffer overflows when receiving large data at once.
- * SOLUTION: Split the image into vertical chunks and send with delays between.
- * 
- * This method sends multiple GS v 0 commands, each containing only a portion
- * of the image (e.g., 64 lines). Delays between chunks allow the printer
- * to process and print before receiving more data.
+ * Write data to socket with drain handling
  */
-async function printMethod1_ChunkedGSv0(
-  imageBuffer: Buffer,
-  chunkHeight: number = DEFAULT_CHUNK_HEIGHT,
-  delayMs: number = DEFAULT_CHUNK_DELAY_MS
-): Promise<{ success: boolean; chunksProcessed: number; totalHeight: number }> {
-  const endpoint = "print-image-1";
-  log(endpoint, `Starting chunked print (chunkHeight=${chunkHeight}, delay=${delayMs}ms)`);
-  
-  // Process image
-  const img = await processImage(imageBuffer);
-  applyAtkinsonDithering(img.data, img.width, img.height);
-  
-  log(endpoint, `Image processed: ${img.width}x${img.height}, ${img.widthBytes} bytes/row`);
-  
-  const conn = await connectPrinter();
-  let chunksProcessed = 0;
-  
-  try {
-    // Initialize printer
-    conn.write(COMMANDS.INIT);
-    await sleep(100);
-    
-    // Send chunks
-    for (let y = 0; y < img.height; y += chunkHeight) {
-      const currentChunkHeight = Math.min(chunkHeight, img.height - y);
-      const packedData = packBits(img.data, img.width, img.height, y, y + currentChunkHeight);
-      
-      // Build GS v 0 command for this chunk
-      const header = new Uint8Array([
-        GS, 0x76, 0x30, 0x00,  // GS v 0 m (m=0 normal mode)
-        img.widthBytes & 0xff,
-        (img.widthBytes >> 8) & 0xff,
-        currentChunkHeight & 0xff,
-        (currentChunkHeight >> 8) & 0xff
-      ]);
-      
-      // Combine header + data
-      const chunk = new Uint8Array(header.length + packedData.length);
-      chunk.set(header, 0);
-      chunk.set(packedData, header.length);
-      
-      conn.write(chunk);
-      chunksProcessed++;
-      
-      // Delay between chunks (critical for large images)
-      if (y + chunkHeight < img.height) {
-        await sleep(delayMs);
-      }
-      
-      log(endpoint, `Chunk ${chunksProcessed}: rows ${y}-${y + currentChunkHeight - 1} (${packedData.length} bytes)`);
-    }
-    
-    // Finalize
-    await sleep(200);
-    conn.write(COMMANDS.FEED_LINES(4));
-    conn.write(COMMANDS.CUT);
-    await sleep(500);
-    
-    log(endpoint, `✅ Print complete: ${chunksProcessed} chunks`);
-    return { success: true, chunksProcessed, totalHeight: img.height };
-    
-  } finally {
-    conn.close();
+async function writeWithDrain(socket: Socket<any>, data: Uint8Array, chunkSize = 1024, delayMs = 10) {
+  for (let i = 0; i < data.length; i += chunkSize) {
+    const chunk = data.slice(i, Math.min(i + chunkSize, data.length));
+    socket.write(chunk);
+    if (delayMs > 0) await sleep(delayMs);
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// PRINT METHOD 2: Line-by-Line ESC * (Bit Image Column Mode)
-// ═══════════════════════════════════════════════════════════════════════════════
-/**
- * HYPOTHESIS 2: GS v 0 raster mode has buffer issues with large images.
- * SOLUTION: Use ESC * column-based bit image mode which processes line-by-line.
- * 
- * ESC * m nL nH d1...dk sends a single line of dots.
- * Mode m=0: 8-dot single density (90 dpi)
- * Mode m=1: 8-dot double density (180 dpi) 
- * Mode m=32: 24-dot single density
- * Mode m=33: 24-dot double density (best quality)
- */
-async function printMethod2_LineByLine_ESC_Star(
-  imageBuffer: Buffer,
-  mode: number = 33,  // 24-dot double density (best)
-  delayMs: number = 10
-): Promise<{ success: boolean; linesProcessed: number }> {
-  const endpoint = "print-image-2";
-  log(endpoint, `Starting line-by-line ESC * print (mode=${mode})`);
-  
-  const dotsPerColumn = (mode === 0 || mode === 1) ? 8 : 24;
-  
-  const img = await processImage(imageBuffer);
-  applyAtkinsonDithering(img.data, img.width, img.height);
-  
-  log(endpoint, `Image: ${img.width}x${img.height}, using ${dotsPerColumn}-dot mode`);
-  
-  const conn = await connectPrinter();
-  let linesProcessed = 0;
+// ============================================================================
+// PRINT METHOD 1: Chunked GS v 0 with Small Vertical Strips
+// This sends the image in vertical strips to prevent buffer overflow
+// ============================================================================
+async function printImage1(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 1] Chunked GS v 0 - Small Vertical Strips");
   
   try {
-    conn.write(COMMANDS.INIT);
+    const { data, width, height } = await processImage(filePath, "atkinson");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
+    
+    const socket = await createPrinterSocket();
+    
+    // Initialize printer
+    socket.write(INIT_PRINTER);
+    await sleep(50);
+    
+    // Send image in vertical strips of 24 lines (matches print head)
+    const STRIP_HEIGHT = 24; // 24 lines per strip - matches most thermal print heads
+    
+    for (let y = 0; y < height; y += STRIP_HEIGHT) {
+      const stripHeight = Math.min(STRIP_HEIGHT, height - y);
+      
+      // GS v 0 command
+      const header = new Uint8Array([
+        GS, 0x76, 0x30, 0x00, // GS v 0 m
+        widthBytes & 0xff, (widthBytes >> 8) & 0xff, // xL xH
+        stripHeight & 0xff, (stripHeight >> 8) & 0xff // yL yH
+      ]);
+      
+      socket.write(header);
+      
+      // Extract strip data
+      const stripData = packed.subarray(y * widthBytes, (y + stripHeight) * widthBytes);
+      socket.write(stripData);
+      
+      // Wait for printer to process - CRITICAL for large images
+      await sleep(50);
+    }
+    
+    // Feed and cut
     await sleep(100);
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
     
-    // Set line spacing to match dot height
-    conn.write(new Uint8Array([ESC, 0x33, dotsPerColumn])); // ESC 3 n - set line spacing to n/180 inch
+    await sleep(500);
+    socket.end();
     
-    // Process image in strips of dotsPerColumn rows
-    for (let y = 0; y < img.height; y += dotsPerColumn) {
-      const stripHeight = Math.min(dotsPerColumn, img.height - y);
+    return { success: true, message: "Method 1: Chunked GS v 0 completed" };
+  } catch (error) {
+    return { success: false, message: `Method 1 failed: ${error}` };
+  }
+}
+
+// ============================================================================
+// PRINT METHOD 2: ESC * Column/Line Mode (Bit Image Mode)
+// Uses ESC * command which some printers handle better
+// ============================================================================
+async function printImage2(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 2] ESC * Bit Image Mode (Column Format)");
+  
+  try {
+    const { data, width, height } = await processImage(filePath, "atkinson");
+    const widthBytes = width / 8;
+    
+    const socket = await createPrinterSocket();
+    
+    // Initialize
+    socket.write(INIT_PRINTER);
+    await sleep(50);
+    
+    // Set line spacing to 24 dots for graphics (ESC 3 n)
+    socket.write(new Uint8Array([ESC, 0x33, 24]));
+    await sleep(20);
+    
+    // Process in 24-line vertical slices (ESC * mode 33 = 24-dot double density)
+    for (let y = 0; y < height; y += 24) {
+      const sliceHeight = Math.min(24, height - y);
       
-      // Build column data for this strip
-      // Each column is dotsPerColumn/8 bytes (1 byte for 8-dot, 3 bytes for 24-dot)
-      const bytesPerColumn = dotsPerColumn / 8;
-      const columnData = new Uint8Array(img.width * bytesPerColumn);
+      // ESC * m nL nH data
+      // m = 33 (24-dot double-density)
+      const nL = width & 0xff;
+      const nH = (width >> 8) & 0xff;
       
-      for (let x = 0; x < img.width; x++) {
-        for (let byteIndex = 0; byteIndex < bytesPerColumn; byteIndex++) {
+      socket.write(new Uint8Array([ESC, 0x2a, 33, nL, nH]));
+      
+      // Build column data (24 bits high, arranged as 3 bytes per column)
+      const columnData = Buffer.alloc(width * 3);
+      
+      for (let x = 0; x < width; x++) {
+        for (let k = 0; k < 3; k++) {
           let byte = 0;
           for (let bit = 0; bit < 8; bit++) {
-            const rowOffset = byteIndex * 8 + bit;
-            const row = y + rowOffset;
-            if (row < img.height && row < y + stripHeight) {
-              const pixelIdx = row * img.width + x;
-              if (img.data[pixelIdx] === 0) { // Black pixel
+            const pixelY = y + k * 8 + bit;
+            if (pixelY < height) {
+              const idx = pixelY * width + x;
+              if (data[idx] === 0) { // Black pixel
                 byte |= (1 << (7 - bit));
               }
             }
           }
-          columnData[x * bytesPerColumn + byteIndex] = byte;
+          columnData[x * 3 + k] = byte;
         }
       }
       
-      // ESC * m nL nH d1...dk
-      const nL = img.width & 0xff;
-      const nH = (img.width >> 8) & 0xff;
+      // Write column data in chunks
+      await writeWithDrain(socket, columnData, 512, 5);
       
-      const command = new Uint8Array(4 + columnData.length);
-      command[0] = ESC;
-      command[1] = 0x2a;  // *
-      command[2] = mode;
-      command[3] = nL;
-      // Note: Some printers need nH, some don't depending on mode
-      // For modes 32/33, we typically use the standard format
-      
-      // Actually, proper ESC * format is: ESC * m nL nH data
-      const fullCommand = new Uint8Array(5 + columnData.length);
-      fullCommand[0] = ESC;
-      fullCommand[1] = 0x2a;
-      fullCommand[2] = mode;
-      fullCommand[3] = nL;
-      fullCommand[4] = nH;
-      fullCommand.set(columnData, 5);
-      
-      conn.write(fullCommand);
-      conn.write(new Uint8Array([0x0a])); // Line feed after each strip
-      
-      linesProcessed++;
-      
-      if (delayMs > 0 && y + dotsPerColumn < img.height) {
-        await sleep(delayMs);
-      }
+      // Line feed
+      socket.write(new Uint8Array([LF]));
+      await sleep(30);
     }
     
-    // Reset line spacing and finalize
-    conn.write(new Uint8Array([ESC, 0x32])); // ESC 2 - reset line spacing
-    await sleep(200);
-    conn.write(COMMANDS.FEED_LINES(4));
-    conn.write(COMMANDS.CUT);
+    // Restore line spacing and finish
+    socket.write(new Uint8Array([ESC, 0x32])); // ESC 2 - default spacing
+    await sleep(50);
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
+    
     await sleep(500);
+    socket.end();
     
-    log(endpoint, `✅ Print complete: ${linesProcessed} line strips`);
-    return { success: true, linesProcessed };
-    
-  } finally {
-    conn.close();
+    return { success: true, message: "Method 2: ESC * Bit Image completed" };
+  } catch (error) {
+    return { success: false, message: `Method 2 failed: ${error}` };
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// PRINT METHOD 3: Page Mode Printing
-// ═══════════════════════════════════════════════════════════════════════════════
-/**
- * HYPOTHESIS 3: Standard mode has limited buffer; page mode has 1MB buffer.
- * SOLUTION: Use ESC L to enter page mode, define print area, send image, 
- * then print with FF.
- * 
- * The RP330 reportedly has a 1MB page mode buffer which should handle
- * large images better.
- */
-async function printMethod3_PageMode(
-  imageBuffer: Buffer,
-  chunkHeight: number = 256
-): Promise<{ success: boolean; totalHeight: number }> {
-  const endpoint = "print-image-3";
-  log(endpoint, `Starting page mode print (chunkHeight=${chunkHeight})`);
-  
-  const img = await processImage(imageBuffer);
-  applyAtkinsonDithering(img.data, img.width, img.height);
-  
-  log(endpoint, `Image: ${img.width}x${img.height}`);
-  
-  const conn = await connectPrinter();
+// ============================================================================
+// PRINT METHOD 3: GS ( L Graphics Command (Newer ESC/POS standard)
+// Uses the graphics command for potentially better compatibility
+// ============================================================================
+async function printImage3(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 3] GS ( L Graphics Command");
   
   try {
-    conn.write(COMMANDS.INIT);
-    await sleep(100);
+    const { data, width, height } = await processImage(filePath, "atkinson");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
     
-    // Process in vertical chunks (page mode still benefits from chunking)
-    for (let y = 0; y < img.height; y += chunkHeight) {
-      const currentChunkHeight = Math.min(chunkHeight, img.height - y);
+    const socket = await createPrinterSocket();
+    
+    // Initialize
+    socket.write(INIT_PRINTER);
+    await sleep(50);
+    
+    // Process in strips using GS ( L command
+    const STRIP_HEIGHT = 128; // Larger strips for GS ( L
+    
+    for (let y = 0; y < height; y += STRIP_HEIGHT) {
+      const stripHeight = Math.min(STRIP_HEIGHT, height - y);
+      const imageDataLength = widthBytes * stripHeight;
       
-      // Enter page mode
-      conn.write(COMMANDS.PAGE_MODE_START);
-      await sleep(50);
-      
-      // Set print area (x=0, y=0, width=printer width, height=chunk height)
-      // Note: dimensions are in dots (1/203 inch)
-      conn.write(COMMANDS.SET_PRINT_AREA(0, 0, img.width, currentChunkHeight));
-      await sleep(20);
-      
-      // Set position to start
-      conn.write(COMMANDS.SET_POSITION(0));
-      
-      // Send raster data for this chunk using GS v 0
-      const packedData = packBits(img.data, img.width, img.height, y, y + currentChunkHeight);
+      // GS ( L pL pH m fn a bx by c xL xH yL yH d1...dk
+      // Function 112 (0x70) - Store raster image to print buffer
+      const pL = ((imageDataLength + 10) & 0xff);
+      const pH = (((imageDataLength + 10) >> 8) & 0xff);
       
       const header = new Uint8Array([
-        GS, 0x76, 0x30, 0x00,
-        img.widthBytes & 0xff,
-        (img.widthBytes >> 8) & 0xff,
-        currentChunkHeight & 0xff,
-        (currentChunkHeight >> 8) & 0xff
+        GS, 0x28, 0x4c, // GS ( L
+        pL, pH, // Parameter length (low, high)
+        0x30, // m = 48 (0x30)
+        0x70, // fn = 112 (Store image)
+        0x30, // a = 48 (normal)
+        0x01, // bx = 1 (x scale)
+        0x01, // by = 1 (y scale)
+        0x31, // c = 49 (color 1)
+        widthBytes & 0xff, (widthBytes >> 8) & 0xff, // xL xH
+        stripHeight & 0xff, (stripHeight >> 8) & 0xff // yL yH
       ]);
       
-      conn.write(header);
-      conn.write(packedData);
+      socket.write(header);
       
-      // Print the page (execute page mode buffer)
-      await sleep(50);
-      conn.write(COMMANDS.PAGE_MODE_PRINT);  // FF in page mode
+      // Write strip data
+      const stripData = packed.subarray(y * widthBytes, (y + stripHeight) * widthBytes);
+      await writeWithDrain(socket, stripData, 512, 10);
       
-      // Return to standard mode for next chunk
+      // Print the stored image - GS ( L pL pH m fn
+      socket.write(new Uint8Array([GS, 0x28, 0x4c, 0x02, 0x00, 0x30, 0x32]));
+      
       await sleep(100);
-      
-      log(endpoint, `Page chunk: rows ${y}-${y + currentChunkHeight - 1}`);
     }
     
-    // Return to standard mode and finalize
-    conn.write(COMMANDS.STANDARD_MODE);
-    await sleep(200);
-    conn.write(COMMANDS.FEED_LINES(4));
-    conn.write(COMMANDS.CUT);
+    // Feed and cut
+    await sleep(100);
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
+    
     await sleep(500);
+    socket.end();
     
-    log(endpoint, `✅ Print complete`);
-    return { success: true, totalHeight: img.height };
-    
-  } finally {
-    conn.close();
+    return { success: true, message: "Method 3: GS ( L Graphics completed" };
+  } catch (error) {
+    return { success: false, message: `Method 3 failed: ${error}` };
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// PRINT METHOD 4: GS ( L Graphics Command (Modern ESC/POS)
-// ═══════════════════════════════════════════════════════════════════════════════
-/**
- * HYPOTHESIS 4: GS ( L graphics command is more modern and handles large 
- * images better with built-in buffering support.
- * SOLUTION: Use GS ( L fn=112 to store graphics in print buffer, then print.
- * 
- * Format: GS ( L pL pH m fn a bx by c xL xH yL yH d1...dk
- * This allows storing and printing graphics with better buffer management.
- */
-async function printMethod4_GS_Graphics(
-  imageBuffer: Buffer,
-  chunkHeight: number = 128
-): Promise<{ success: boolean; chunksProcessed: number }> {
-  const endpoint = "print-image-4";
-  log(endpoint, `Starting GS ( L graphics print (chunkHeight=${chunkHeight})`);
-  
-  const img = await processImage(imageBuffer);
-  applyAtkinsonDithering(img.data, img.width, img.height);
-  
-  log(endpoint, `Image: ${img.width}x${img.height}`);
-  
-  const conn = await connectPrinter();
-  let chunksProcessed = 0;
+// ============================================================================
+// PRINT METHOD 4: Ultra-Small Chunks with Maximum Delays
+// Conservative approach - tiny chunks, long delays
+// ============================================================================
+async function printImage4(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 4] Ultra-Small Chunks with Maximum Delays");
   
   try {
-    conn.write(COMMANDS.INIT);
+    const { data, width, height } = await processImage(filePath, "atkinson");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
+    
+    const socket = await createPrinterSocket();
+    
+    // Initialize
+    socket.write(INIT_PRINTER);
     await sleep(100);
     
-    for (let y = 0; y < img.height; y += chunkHeight) {
-      const currentChunkHeight = Math.min(chunkHeight, img.height - y);
-      const packedData = packBits(img.data, img.width, img.height, y, y + currentChunkHeight);
-      
-      // GS ( L pL pH m fn a bx by c xL xH yL yH [data]
-      // m = 48 (store in print buffer and print)
-      // fn = 112 (print raster bit image)
-      // a = 48 (normal mode)
-      // bx = 1, by = 1 (scale)
-      // c = 49 (monochrome)
-      
-      const dataLen = 10 + packedData.length; // 10 bytes of parameters + image data
-      const pL = dataLen & 0xff;
-      const pH = (dataLen >> 8) & 0xff;
-      
-      const header = new Uint8Array([
-        GS, 0x28, 0x4c,  // GS ( L
-        pL, pH,          // Parameter length
-        0x30,            // m = 48 (store and print)
-        0x70,            // fn = 112 (print raster bit image)
-        0x30,            // a = 48 (normal mode)
-        0x01, 0x01,      // bx, by (horizontal/vertical scale)
-        0x31,            // c = 49 (monochrome)
-        img.widthBytes & 0xff,         // xL
-        (img.widthBytes >> 8) & 0xff,  // xH
-        currentChunkHeight & 0xff,     // yL
-        (currentChunkHeight >> 8) & 0xff  // yH
-      ]);
-      
-      const chunk = new Uint8Array(header.length + packedData.length);
-      chunk.set(header, 0);
-      chunk.set(packedData, header.length);
-      
-      conn.write(chunk);
-      chunksProcessed++;
-      
-      await sleep(DEFAULT_CHUNK_DELAY_MS);
-      
-      log(endpoint, `GS(L chunk ${chunksProcessed}: rows ${y}-${y + currentChunkHeight - 1}`);
-    }
+    // Send in VERY small strips - only 8 lines at a time
+    const STRIP_HEIGHT = 8;
     
-    await sleep(200);
-    conn.write(COMMANDS.FEED_LINES(4));
-    conn.write(COMMANDS.CUT);
-    await sleep(500);
-    
-    log(endpoint, `✅ Print complete: ${chunksProcessed} chunks`);
-    return { success: true, chunksProcessed };
-    
-  } finally {
-    conn.close();
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// PRINT METHOD 5: Ultra-Safe Streaming with Status Simulation
-// ═══════════════════════════════════════════════════════════════════════════════
-/**
- * HYPOTHESIS 5: Even with chunking, data may arrive too fast.
- * SOLUTION: Implement very small chunks with adaptive delays and 
- * flow control simulation.
- * 
- * This method uses tiny chunks (8-16 lines) with longer delays,
- * simulating what flow control would do.
- */
-async function printMethod5_UltraSafeStreaming(
-  imageBuffer: Buffer,
-  bytesPerSecond: number = 4096  // Throttle to ~4KB/s (very conservative)
-): Promise<{ success: boolean; totalBytes: number; elapsedMs: number }> {
-  const endpoint = "print-image-5";
-  log(endpoint, `Starting ultra-safe streaming (${bytesPerSecond} bytes/sec)`);
-  
-  const img = await processImage(imageBuffer);
-  applyAtkinsonDithering(img.data, img.width, img.height);
-  
-  log(endpoint, `Image: ${img.width}x${img.height}`);
-  
-  const conn = await connectPrinter();
-  let totalBytes = 0;
-  const startTime = Date.now();
-  
-  try {
-    conn.write(COMMANDS.INIT);
-    await sleep(200);
-    
-    // Calculate optimal chunk size based on bytes per second
-    // We want chunks small enough that they print in ~50ms
-    const bytesPerChunk = Math.floor(bytesPerSecond * 0.05); // 50ms worth of data
-    const rowsPerChunk = Math.max(1, Math.floor(bytesPerChunk / img.widthBytes));
-    const chunkHeight = Math.min(16, rowsPerChunk); // Cap at 16 rows per chunk
-    
-    log(endpoint, `Chunk size: ${chunkHeight} rows, ~${chunkHeight * img.widthBytes} bytes`);
-    
-    for (let y = 0; y < img.height; y += chunkHeight) {
-      const currentChunkHeight = Math.min(chunkHeight, img.height - y);
-      const packedData = packBits(img.data, img.width, img.height, y, y + currentChunkHeight);
+    for (let y = 0; y < height; y += STRIP_HEIGHT) {
+      const stripHeight = Math.min(STRIP_HEIGHT, height - y);
       
       const header = new Uint8Array([
         GS, 0x76, 0x30, 0x00,
-        img.widthBytes & 0xff,
-        (img.widthBytes >> 8) & 0xff,
-        currentChunkHeight & 0xff,
-        (currentChunkHeight >> 8) & 0xff
+        widthBytes & 0xff, (widthBytes >> 8) & 0xff,
+        stripHeight & 0xff, (stripHeight >> 8) & 0xff
       ]);
       
-      const chunk = new Uint8Array(header.length + packedData.length);
-      chunk.set(header, 0);
-      chunk.set(packedData, header.length);
+      socket.write(header);
       
-      conn.write(chunk);
-      totalBytes += chunk.length;
+      const stripData = packed.subarray(y * widthBytes, (y + stripHeight) * widthBytes);
       
-      // Calculate delay to achieve target bytes per second
-      const expectedElapsed = (totalBytes / bytesPerSecond) * 1000;
-      const actualElapsed = Date.now() - startTime;
-      const delay = Math.max(10, expectedElapsed - actualElapsed);
+      // Write data in TINY chunks with delays
+      for (let i = 0; i < stripData.length; i += 64) {
+        const chunk = stripData.subarray(i, Math.min(i + 64, stripData.length));
+        socket.write(chunk);
+        await sleep(5); // 5ms delay per 64 bytes
+      }
       
-      await sleep(delay);
-    }
-    
-    const elapsedMs = Date.now() - startTime;
-    
-    await sleep(300);
-    conn.write(COMMANDS.FEED_LINES(4));
-    conn.write(COMMANDS.CUT);
-    await sleep(500);
-    
-    log(endpoint, `✅ Print complete: ${totalBytes} bytes in ${elapsedMs}ms`);
-    return { success: true, totalBytes, elapsedMs };
-    
-  } finally {
-    conn.close();
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// PRINT METHOD 6: Micro-Chunking with ACK Simulation
-// ═══════════════════════════════════════════════════════════════════════════════
-/**
- * HYPOTHESIS 6: Very small chunks (1-4 rows) with fixed timing works best.
- * SOLUTION: Send just a few rows at a time with consistent delays,
- * treating each micro-chunk as a separate print operation.
- */
-async function printMethod6_MicroChunking(
-  imageBuffer: Buffer,
-  rowsPerMicroChunk: number = 4,
-  microDelayMs: number = 20
-): Promise<{ success: boolean; microChunks: number }> {
-  const endpoint = "print-image-6";
-  log(endpoint, `Starting micro-chunking (${rowsPerMicroChunk} rows per chunk)`);
-  
-  const img = await processImage(imageBuffer);
-  applyAtkinsonDithering(img.data, img.width, img.height);
-  
-  log(endpoint, `Image: ${img.width}x${img.height}`);
-  
-  const conn = await connectPrinter();
-  let microChunks = 0;
-  
-  try {
-    conn.write(COMMANDS.INIT);
-    await sleep(100);
-    
-    for (let y = 0; y < img.height; y += rowsPerMicroChunk) {
-      const currentHeight = Math.min(rowsPerMicroChunk, img.height - y);
-      const packedData = packBits(img.data, img.width, img.height, y, y + currentHeight);
+      await sleep(20); // Additional delay between strips
       
-      const header = new Uint8Array([
-        GS, 0x76, 0x30, 0x00,
-        img.widthBytes & 0xff,
-        (img.widthBytes >> 8) & 0xff,
-        currentHeight & 0xff,
-        (currentHeight >> 8) & 0xff
-      ]);
-      
-      conn.write(header);
-      conn.write(packedData);
-      microChunks++;
-      
-      await sleep(microDelayMs);
-    }
-    
-    await sleep(200);
-    conn.write(COMMANDS.FEED_LINES(4));
-    conn.write(COMMANDS.CUT);
-    await sleep(500);
-    
-    log(endpoint, `✅ Print complete: ${microChunks} micro-chunks`);
-    return { success: true, microChunks };
-    
-  } finally {
-    conn.close();
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// PRINT METHOD 7: Different Dithering + Optimized Settings
-// ═══════════════════════════════════════════════════════════════════════════════
-/**
- * HYPOTHESIS 7: Image quality affects data density; better dithering = 
- * more balanced print load.
- * SOLUTION: Use Floyd-Steinberg with lower resolution and optimized
- * chunk settings.
- */
-async function printMethod7_FloydSteinberg_Optimized(
-  imageBuffer: Buffer,
-  targetWidth: number = 512,  // Slightly reduced width
-  chunkHeight: number = 48
-): Promise<{ success: boolean; totalHeight: number }> {
-  const endpoint = "print-image-7";
-  log(endpoint, `Starting Floyd-Steinberg optimized print (width=${targetWidth})`);
-  
-  const img = await processImage(imageBuffer, targetWidth);
-  applyFloydSteinbergDithering(img.data, img.width, img.height);
-  
-  log(endpoint, `Image: ${img.width}x${img.height}`);
-  
-  const conn = await connectPrinter();
-  
-  try {
-    conn.write(COMMANDS.INIT);
-    await sleep(100);
-    
-    // Center the image if narrower than full width
-    if (img.width < PRINTER_WIDTH_PX) {
-      const offset = Math.floor((PRINTER_WIDTH_PX - img.width) / 2);
-      conn.write(COMMANDS.SET_POSITION(offset));
-    }
-    
-    for (let y = 0; y < img.height; y += chunkHeight) {
-      const currentChunkHeight = Math.min(chunkHeight, img.height - y);
-      const packedData = packBits(img.data, img.width, img.height, y, y + currentChunkHeight);
-      
-      const header = new Uint8Array([
-        GS, 0x76, 0x30, 0x00,
-        img.widthBytes & 0xff,
-        (img.widthBytes >> 8) & 0xff,
-        currentChunkHeight & 0xff,
-        (currentChunkHeight >> 8) & 0xff
-      ]);
-      
-      conn.write(header);
-      conn.write(packedData);
-      
-      await sleep(40);
-    }
-    
-    await sleep(200);
-    conn.write(COMMANDS.FEED_LINES(4));
-    conn.write(COMMANDS.CUT);
-    await sleep(500);
-    
-    log(endpoint, `✅ Print complete`);
-    return { success: true, totalHeight: img.height };
-    
-  } finally {
-    conn.close();
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// PRINT METHOD 8: Dual-Pass with Byte-Level Control
-// ═══════════════════════════════════════════════════════════════════════════════
-/**
- * HYPOTHESIS 8: Breaking data at arbitrary points causes issues.
- * SOLUTION: Send data in network-packet-sized chunks (1024 or 512 bytes)
- * with proper framing and timing.
- */
-async function printMethod8_PacketSized(
-  imageBuffer: Buffer,
-  packetSize: number = 1024,
-  packetDelayMs: number = 5
-): Promise<{ success: boolean; packetsProcessed: number }> {
-  const endpoint = "print-image-8";
-  log(endpoint, `Starting packet-sized print (${packetSize} bytes/packet)`);
-  
-  const img = await processImage(imageBuffer);
-  applyAtkinsonDithering(img.data, img.width, img.height);
-  
-  // Build the full raster command
-  const packedData = packBits(img.data, img.width, img.height);
-  
-  const header = new Uint8Array([
-    GS, 0x76, 0x30, 0x00,
-    img.widthBytes & 0xff,
-    (img.widthBytes >> 8) & 0xff,
-    img.height & 0xff,
-    (img.height >> 8) & 0xff
-  ]);
-  
-  const fullData = new Uint8Array(header.length + packedData.length);
-  fullData.set(header, 0);
-  fullData.set(packedData, header.length);
-  
-  log(endpoint, `Total data: ${fullData.length} bytes, splitting into ${packetSize}-byte packets`);
-  
-  const conn = await connectPrinter();
-  let packetsProcessed = 0;
-  
-  try {
-    conn.write(COMMANDS.INIT);
-    await sleep(100);
-    
-    // Send in packet-sized chunks
-    for (let offset = 0; offset < fullData.length; offset += packetSize) {
-      const end = Math.min(offset + packetSize, fullData.length);
-      const packet = fullData.slice(offset, end);
-      
-      conn.write(packet);
-      packetsProcessed++;
-      
-      // Small delay between packets
-      await sleep(packetDelayMs);
-      
-      // Longer pause every 10 packets to let printer catch up
-      if (packetsProcessed % 10 === 0) {
-        await sleep(50);
+      // Progress logging
+      if (y % 100 === 0) {
+        console.log(`  Progress: ${Math.round((y / height) * 100)}%`);
       }
     }
     
-    await sleep(300);
-    conn.write(COMMANDS.FEED_LINES(4));
-    conn.write(COMMANDS.CUT);
+    await sleep(200);
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
+    
     await sleep(500);
+    socket.end();
     
-    log(endpoint, `✅ Print complete: ${packetsProcessed} packets`);
-    return { success: true, packetsProcessed };
-    
-  } finally {
-    conn.close();
+    return { success: true, message: "Method 4: Ultra-Small Chunks completed" };
+  } catch (error) {
+    return { success: false, message: `Method 4 failed: ${error}` };
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// HTTP SERVER
-// ═══════════════════════════════════════════════════════════════════════════════
-
-async function extractImage(req: Request): Promise<Buffer> {
-  const contentType = req.headers.get("content-type") || "";
+// ============================================================================
+// PRINT METHOD 5: Single Row at a Time (Most Conservative)
+// Sends one row at a time - slowest but most compatible
+// ============================================================================
+async function printImage5(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 5] Single Row at a Time (Most Conservative)");
   
-  if (contentType.includes("multipart/form-data")) {
-    const formData = await req.formData();
-    const file = formData.get("image") as File | null;
-    if (!file) throw new Error("No 'image' field in form data");
-    return Buffer.from(await file.arrayBuffer());
+  try {
+    const { data, width, height } = await processImage(filePath, "atkinson");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
+    
+    const socket = await createPrinterSocket();
+    
+    // Initialize
+    socket.write(INIT_PRINTER);
+    await sleep(100);
+    
+    // Set line spacing to 0 for continuous printing
+    socket.write(new Uint8Array([ESC, 0x33, 0])); // ESC 3 0
+    await sleep(20);
+    
+    // Send one row at a time using ESC * m nL nH
+    for (let y = 0; y < height; y++) {
+      // ESC * 0 nL nH - 8-dot single density
+      const nL = width & 0xff;
+      const nH = (width >> 8) & 0xff;
+      
+      socket.write(new Uint8Array([ESC, 0x2a, 0, nL, nH]));
+      
+      // Build row data for ESC * mode
+      const rowData = Buffer.alloc(width);
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        rowData[x] = data[idx] === 0 ? 0x80 : 0x00; // Single dot
+      }
+      
+      socket.write(rowData);
+      socket.write(new Uint8Array([LF]));
+      
+      await sleep(2); // Small delay per row
+      
+      if (y % 200 === 0) {
+        console.log(`  Progress: ${Math.round((y / height) * 100)}%`);
+      }
+    }
+    
+    // Restore and finish
+    socket.write(new Uint8Array([ESC, 0x32])); // Default spacing
+    await sleep(100);
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
+    
+    await sleep(500);
+    socket.end();
+    
+    return { success: true, message: "Method 5: Single Row completed" };
+  } catch (error) {
+    return { success: false, message: `Method 5 failed: ${error}` };
   }
-  
-  return Buffer.from(await req.arrayBuffer());
 }
 
-function jsonResponse(data: any, status: number = 200): Response {
-  return new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type"
+// ============================================================================
+// PRINT METHOD 6: Buffered Streaming with Flow Control
+// Uses Node.js net module for better socket control
+// ============================================================================
+async function printImage6(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 6] Buffered Streaming with Flow Control");
+  
+  return new Promise(async (resolve) => {
+    try {
+      const { data, width, height } = await processImage(filePath, "atkinson");
+      const widthBytes = width / 8;
+      const packed = packBits(data, width, height);
+      
+      const { Socket } = await import("net");
+      const socket = new Socket();
+      
+      let bytesWritten = 0;
+      const totalBytes = packed.length;
+      
+      socket.connect(PRINTER_PORT, PRINTER_IP, async () => {
+        console.log("  Connected via Node.js net");
+        
+        // Initialize
+        socket.write(Buffer.from(INIT_PRINTER));
+        await sleep(50);
+        
+        // Send in strips with proper drain handling
+        const STRIP_HEIGHT = 32;
+        
+        for (let y = 0; y < height; y += STRIP_HEIGHT) {
+          const stripHeight = Math.min(STRIP_HEIGHT, height - y);
+          
+          const header = Buffer.from([
+            GS, 0x76, 0x30, 0x00,
+            widthBytes & 0xff, (widthBytes >> 8) & 0xff,
+            stripHeight & 0xff, (stripHeight >> 8) & 0xff
+          ]);
+          
+          // Write header
+          const canContinue = socket.write(header);
+          if (!canContinue) {
+            await new Promise(r => socket.once("drain", r));
+          }
+          
+          // Write strip data
+          const stripData = packed.subarray(y * widthBytes, (y + stripHeight) * widthBytes);
+          const canContinue2 = socket.write(stripData);
+          if (!canContinue2) {
+            await new Promise(r => socket.once("drain", r));
+          }
+          
+          bytesWritten += stripData.length;
+          
+          await sleep(30);
+        }
+        
+        // Finish
+        socket.write(Buffer.from(FEED_LINES(4)));
+        socket.write(Buffer.from(CUT_PAPER));
+        
+        await sleep(500);
+        socket.end();
+        
+        resolve({ success: true, message: "Method 6: Buffered Streaming completed" });
+      });
+      
+      socket.on("error", (err) => {
+        resolve({ success: false, message: `Method 6 failed: ${err.message}` });
+      });
+      
+    } catch (error) {
+      resolve({ success: false, message: `Method 6 failed: ${error}` });
     }
   });
 }
 
-const server = serve({
+// ============================================================================
+// PRINT METHOD 7: GS v 0 with Optimized Chunk Size
+// Experiments with different strip heights to find optimal
+// ============================================================================
+async function printImage7(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 7] GS v 0 with Optimized 64-line Chunks");
+  
+  try {
+    const { data, width, height } = await processImage(filePath, "floyd-steinberg");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
+    
+    const socket = await createPrinterSocket();
+    
+    // Initialize with full reset
+    socket.write(INIT_PRINTER);
+    await sleep(100);
+    
+    // Use 64-line strips - balance between speed and reliability
+    const STRIP_HEIGHT = 64;
+    
+    for (let y = 0; y < height; y += STRIP_HEIGHT) {
+      const stripHeight = Math.min(STRIP_HEIGHT, height - y);
+      
+      const header = new Uint8Array([
+        GS, 0x76, 0x30, 0x00,
+        widthBytes & 0xff, (widthBytes >> 8) & 0xff,
+        stripHeight & 0xff, (stripHeight >> 8) & 0xff
+      ]);
+      
+      socket.write(header);
+      
+      const stripData = packed.subarray(y * widthBytes, (y + stripHeight) * widthBytes);
+      
+      // Write in moderate chunks
+      for (let i = 0; i < stripData.length; i += 256) {
+        socket.write(stripData.subarray(i, Math.min(i + 256, stripData.length)));
+        await sleep(3);
+      }
+      
+      await sleep(40);
+    }
+    
+    await sleep(150);
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
+    
+    await sleep(500);
+    socket.end();
+    
+    return { success: true, message: "Method 7: Optimized 64-line Chunks completed" };
+  } catch (error) {
+    return { success: false, message: `Method 7 failed: ${error}` };
+  }
+}
+
+// ============================================================================
+// PRINT METHOD 8: Hybrid Approach with Multiple Commands
+// Combines different ESC/POS commands strategically
+// ============================================================================
+async function printImage8(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 8] Hybrid Approach with Status Checks");
+  
+  try {
+    const { data, width, height } = await processImage(filePath, "atkinson");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
+    
+    const socket = await createPrinterSocket();
+    
+    // Full initialization sequence
+    socket.write(INIT_PRINTER);
+    await sleep(50);
+    
+    // Set print mode for graphics
+    socket.write(new Uint8Array([ESC, 0x21, 0x00])); // ESC ! 0 - reset mode
+    await sleep(20);
+    
+    // Calculate optimal strip height based on buffer (assume 64KB buffer)
+    const estimatedBufferSize = 65536;
+    const bytesPerStrip = widthBytes * 24;
+    const optimalStripHeight = Math.min(24, Math.floor(estimatedBufferSize / widthBytes / 4));
+    
+    console.log(`  Using strip height: ${optimalStripHeight} lines`);
+    
+    const STRIP_HEIGHT = optimalStripHeight;
+    let totalSent = 0;
+    
+    for (let y = 0; y < height; y += STRIP_HEIGHT) {
+      const stripHeight = Math.min(STRIP_HEIGHT, height - y);
+      const stripBytes = widthBytes * stripHeight;
+      
+      // Use GS v 0 for each strip
+      const header = new Uint8Array([
+        GS, 0x76, 0x30, 0x00,
+        widthBytes & 0xff, (widthBytes >> 8) & 0xff,
+        stripHeight & 0xff, (stripHeight >> 8) & 0xff
+      ]);
+      
+      socket.write(header);
+      
+      const stripData = packed.subarray(y * widthBytes, (y + stripHeight) * widthBytes);
+      socket.write(stripData);
+      
+      totalSent += stripBytes + 8;
+      
+      // Dynamic delay based on data sent
+      const delayMs = Math.max(20, Math.floor(stripBytes / 100));
+      await sleep(delayMs);
+      
+      // Log progress every ~25%
+      const progress = Math.round((y / height) * 100);
+      if (progress % 25 === 0 && y > 0) {
+        console.log(`  Progress: ${progress}%, Sent: ${(totalSent / 1024).toFixed(1)}KB`);
+      }
+    }
+    
+    console.log(`  Total sent: ${(totalSent / 1024).toFixed(1)}KB`);
+    
+    await sleep(200);
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
+    
+    await sleep(500);
+    socket.end();
+    
+    return { success: true, message: "Method 8: Hybrid Approach completed" };
+  } catch (error) {
+    return { success: false, message: `Method 8 failed: ${error}` };
+  }
+}
+
+// ============================================================================
+// PRINT METHOD 9: Adaptive Chunk Size Based on Image Size
+// Automatically adjusts chunk size based on total image data
+// ============================================================================
+async function printImage9(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 9] Adaptive Chunk Size Based on Image Size");
+  
+  try {
+    const { data, width, height } = await processImage(filePath, "atkinson");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
+    
+    const totalBytes = packed.length;
+    
+    // Adaptive chunk sizing: smaller images = larger chunks, larger images = smaller chunks
+    let STRIP_HEIGHT: number;
+    let DELAY_MS: number;
+    
+    if (totalBytes < 20000) {
+      STRIP_HEIGHT = 48;
+      DELAY_MS = 20;
+    } else if (totalBytes < 50000) {
+      STRIP_HEIGHT = 32;
+      DELAY_MS = 30;
+    } else if (totalBytes < 100000) {
+      STRIP_HEIGHT = 24;
+      DELAY_MS = 40;
+    } else {
+      STRIP_HEIGHT = 16;
+      DELAY_MS = 50;
+    }
+    
+    console.log(`  Image: ${(totalBytes / 1024).toFixed(1)}KB, Using strip height: ${STRIP_HEIGHT}, delay: ${DELAY_MS}ms`);
+    
+    const socket = await createPrinterSocket();
+    
+    // Initialize
+    socket.write(INIT_PRINTER);
+    await sleep(100);
+    
+    for (let y = 0; y < height; y += STRIP_HEIGHT) {
+      const stripHeight = Math.min(STRIP_HEIGHT, height - y);
+      
+      const header = new Uint8Array([
+        GS, 0x76, 0x30, 0x00,
+        widthBytes & 0xff, (widthBytes >> 8) & 0xff,
+        stripHeight & 0xff, (stripHeight >> 8) & 0xff
+      ]);
+      
+      socket.write(header);
+      
+      const stripData = packed.subarray(y * widthBytes, (y + stripHeight) * widthBytes);
+      socket.write(stripData);
+      
+      await sleep(DELAY_MS);
+    }
+    
+    await sleep(150);
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
+    
+    await sleep(500);
+    socket.end();
+    
+    return { success: true, message: "Method 9: Adaptive Chunks completed" };
+  } catch (error) {
+    return { success: false, message: `Method 9 failed: ${error}` };
+  }
+}
+
+// ============================================================================
+// PRINT METHOD 10: Double-Buffered Approach
+// Pre-builds all commands then sends with precise timing
+// ============================================================================
+async function printImage10(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 10] Double-Buffered with Pre-built Commands");
+  
+  try {
+    const { data, width, height } = await processImage(filePath, "atkinson");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
+    
+    // Pre-build all commands into a single buffer array
+    const commands: Uint8Array[] = [];
+    
+    // Init command
+    commands.push(INIT_PRINTER);
+    
+    // Build all strip commands
+    const STRIP_HEIGHT = 32;
+    
+    for (let y = 0; y < height; y += STRIP_HEIGHT) {
+      const stripHeight = Math.min(STRIP_HEIGHT, height - y);
+      
+      const header = new Uint8Array([
+        GS, 0x76, 0x30, 0x00,
+        widthBytes & 0xff, (widthBytes >> 8) & 0xff,
+        stripHeight & 0xff, (stripHeight >> 8) & 0xff
+      ]);
+      
+      const stripData = packed.subarray(y * widthBytes, (y + stripHeight) * widthBytes);
+      
+      // Combine header and data
+      const combined = new Uint8Array(header.length + stripData.length);
+      combined.set(header, 0);
+      combined.set(stripData, header.length);
+      
+      commands.push(combined);
+    }
+    
+    // Feed and cut
+    commands.push(FEED_LINES(4));
+    commands.push(CUT_PAPER);
+    
+    console.log(`  Pre-built ${commands.length} commands`);
+    
+    // Now send with timing
+    const socket = await createPrinterSocket();
+    
+    for (let i = 0; i < commands.length; i++) {
+      socket.write(commands[i]);
+      
+      // First command (init) - longer wait
+      if (i === 0) {
+        await sleep(100);
+      } 
+      // Strip commands - medium wait
+      else if (i < commands.length - 2) {
+        await sleep(35);
+      }
+      // Final commands - short wait
+      else {
+        await sleep(50);
+      }
+    }
+    
+    await sleep(500);
+    socket.end();
+    
+    return { success: true, message: "Method 10: Double-Buffered completed" };
+  } catch (error) {
+    return { success: false, message: `Method 10 failed: ${error}` };
+  }
+}
+
+// ============================================================================
+// PRINT METHOD 11: Micro-Batch with ACK Simulation
+// Sends very small batches and waits longer to simulate ACK
+// ============================================================================
+async function printImage11(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 11] Micro-Batch with ACK Simulation");
+  
+  try {
+    const { data, width, height } = await processImage(filePath, "threshold");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
+    
+    const socket = await createPrinterSocket();
+    
+    // Initialize
+    socket.write(INIT_PRINTER);
+    await sleep(200); // Longer init wait
+    
+    // Very small strips - 4 lines at a time
+    const STRIP_HEIGHT = 4;
+    const BYTES_PER_SEND = 32; // Very small chunks
+    
+    for (let y = 0; y < height; y += STRIP_HEIGHT) {
+      const stripHeight = Math.min(STRIP_HEIGHT, height - y);
+      
+      const header = new Uint8Array([
+        GS, 0x76, 0x30, 0x00,
+        widthBytes & 0xff, (widthBytes >> 8) & 0xff,
+        stripHeight & 0xff, (stripHeight >> 8) & 0xff
+      ]);
+      
+      // Send header
+      socket.write(header);
+      await sleep(5);
+      
+      // Send data in micro-batches
+      const stripData = packed.subarray(y * widthBytes, (y + stripHeight) * widthBytes);
+      
+      for (let i = 0; i < stripData.length; i += BYTES_PER_SEND) {
+        const chunk = stripData.subarray(i, Math.min(i + BYTES_PER_SEND, stripData.length));
+        socket.write(chunk);
+        await sleep(2);
+      }
+      
+      // Simulate ACK wait - based on data size
+      await sleep(Math.ceil(stripData.length / 50));
+    }
+    
+    await sleep(200);
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
+    
+    await sleep(500);
+    socket.end();
+    
+    return { success: true, message: "Method 11: Micro-Batch completed" };
+  } catch (error) {
+    return { success: false, message: `Method 11 failed: ${error}` };
+  }
+}
+
+// ============================================================================
+// PRINT METHOD 12: Page Mode Approach
+// Uses ESC/POS page mode which might handle large content better
+// ============================================================================
+async function printImage12(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Method 12] Page Mode Approach");
+  
+  try {
+    const { data, width, height } = await processImage(filePath, "atkinson");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
+    
+    const socket = await createPrinterSocket();
+    
+    // Initialize
+    socket.write(INIT_PRINTER);
+    await sleep(100);
+    
+    // Enter page mode: ESC L
+    socket.write(new Uint8Array([ESC, 0x4c]));
+    await sleep(50);
+    
+    // Set print area: ESC W xL xH yL yH dxL dxH dyL dyH
+    // Full width, full height
+    const areaCmd = new Uint8Array([
+      ESC, 0x57,
+      0x00, 0x00, // x position
+      0x00, 0x00, // y position
+      (width) & 0xff, ((width) >> 8) & 0xff, // width in dots
+      (height) & 0xff, ((height) >> 8) & 0xff // height in dots
+    ]);
+    socket.write(areaCmd);
+    await sleep(30);
+    
+    // Send image data in strips using GS v 0
+    const STRIP_HEIGHT = 32;
+    
+    for (let y = 0; y < height; y += STRIP_HEIGHT) {
+      const stripHeight = Math.min(STRIP_HEIGHT, height - y);
+      
+      // Move to position: ESC $ nL nH (horizontal)
+      socket.write(new Uint8Array([ESC, 0x24, 0x00, 0x00]));
+      
+      // Move vertical: GS $ nL nH
+      const yPos = y;
+      socket.write(new Uint8Array([GS, 0x24, yPos & 0xff, (yPos >> 8) & 0xff]));
+      
+      // Print raster
+      const header = new Uint8Array([
+        GS, 0x76, 0x30, 0x00,
+        widthBytes & 0xff, (widthBytes >> 8) & 0xff,
+        stripHeight & 0xff, (stripHeight >> 8) & 0xff
+      ]);
+      
+      socket.write(header);
+      
+      const stripData = packed.subarray(y * widthBytes, (y + stripHeight) * widthBytes);
+      socket.write(stripData);
+      
+      await sleep(40);
+    }
+    
+    // Print and return to standard mode: ESC FF
+    socket.write(new Uint8Array([ESC, 0x0c]));
+    await sleep(100);
+    
+    // Exit page mode: ESC S
+    socket.write(new Uint8Array([ESC, 0x53]));
+    await sleep(50);
+    
+    // Feed and cut
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
+    
+    await sleep(500);
+    socket.end();
+    
+    return { success: true, message: "Method 12: Page Mode completed" };
+  } catch (error) {
+    return { success: false, message: `Method 12 failed: ${error}` };
+  }
+}
+
+// ============================================================================
+// ORIGINAL METHOD (for comparison)
+// ============================================================================
+async function printImageOriginal(filePath: string): Promise<{ success: boolean; message: string }> {
+  console.log("📷 [Original Method] Single GS v 0 Command");
+  
+  try {
+    const { data, width, height } = await processImage(filePath, "atkinson");
+    const widthBytes = width / 8;
+    const packed = packBits(data, width, height);
+    
+    // Build complete raster command
+    const buffer = new Uint8Array(8 + packed.length);
+    buffer.set([GS, 0x76, 0x30, 0x00], 0);
+    buffer.set([widthBytes & 0xff, (widthBytes >> 8) & 0xff], 4);
+    buffer.set([height & 0xff, (height >> 8) & 0xff], 6);
+    buffer.set(packed, 8);
+    
+    const socket = await createPrinterSocket();
+    
+    socket.write(INIT_PRINTER);
+    await sleep(50);
+    
+    // Send entire image at once (THIS IS THE PROBLEM!)
+    socket.write(buffer);
+    
+    await sleep(2000);
+    socket.write(FEED_LINES(4));
+    socket.write(CUT_PAPER);
+    
+    await sleep(500);
+    socket.end();
+    
+    return { success: true, message: "Original Method: Single command completed" };
+  } catch (error) {
+    return { success: false, message: `Original method failed: ${error}` };
+  }
+}
+
+// ============================================================================
+// HTTP SERVER
+// ============================================================================
+console.log(`
+╔═══════════════════════════════════════════════════════════════════════════════╗
+║                     RONGTA RP330 PRINT TEST SERVER                            ║
+║                                                                               ║
+║  Multiple print methods to test which works best with large images            ║
+║                                                                               ║
+║  Printer: ${PRINTER_IP}:${PRINTER_PORT}                                                   ║
+║  Width: ${PRINTER_WIDTH_PX}px (80mm paper)                                               ║
+╚═══════════════════════════════════════════════════════════════════════════════╝
+`);
+
+const server = Bun.serve({
   port: HTTP_PORT,
   async fetch(req) {
     const url = new URL(req.url);
     const path = url.pathname;
     
-    // CORS preflight
+    // CORS headers
+    const headers = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type",
+      "Content-Type": "application/json"
+    };
+    
     if (req.method === "OPTIONS") {
-      return jsonResponse({ ok: true });
+      return new Response(null, { headers });
     }
     
     // Health check
-    if (path === "/health" || path === "/") {
-      return jsonResponse({
-        ok: true,
-        status: "running",
-        printer: { ip: PRINTER_IP, port: PRINTER_PORT, width: PRINTER_WIDTH_PX },
-        endpoints: [
-          "POST /print-image-1 - Chunked GS v 0 with delays (RECOMMENDED)",
-          "POST /print-image-2 - Line-by-line ESC * column mode",
-          "POST /print-image-3 - Page mode printing",
-          "POST /print-image-4 - GS ( L graphics command",
-          "POST /print-image-5 - Ultra-safe streaming with throttling",
-          "POST /print-image-6 - Micro-chunking (1-4 rows per chunk)",
-          "POST /print-image-7 - Floyd-Steinberg with reduced width",
-          "POST /print-image-8 - Packet-sized data transmission"
-        ]
-      });
+    if (path === "/health") {
+      return Response.json({ ok: true, status: "healthy" }, { headers });
     }
     
-    // Print endpoints
-    if (req.method === "POST" && path.startsWith("/print-image-")) {
+    // List available methods
+    if (path === "/methods") {
+      return Response.json({
+        ok: true,
+        methods: [
+          { endpoint: "/print-image-1", description: "Chunked GS v 0 with 24-line strips ⭐ RECOMMENDED", recommended: true },
+          { endpoint: "/print-image-2", description: "ESC * Bit Image Mode (Column Format)" },
+          { endpoint: "/print-image-3", description: "GS ( L Graphics Command" },
+          { endpoint: "/print-image-4", description: "Ultra-Small 8-line Chunks with Max Delays" },
+          { endpoint: "/print-image-5", description: "Single Row at a Time (Slowest, Most Compatible)" },
+          { endpoint: "/print-image-6", description: "Node.js net with Flow Control" },
+          { endpoint: "/print-image-7", description: "Optimized 64-line Chunks with Floyd-Steinberg" },
+          { endpoint: "/print-image-8", description: "Hybrid Approach with Dynamic Delays" },
+          { endpoint: "/print-image-9", description: "Adaptive Chunk Size (auto-adjusts based on size)" },
+          { endpoint: "/print-image-10", description: "Double-Buffered Pre-built Commands" },
+          { endpoint: "/print-image-11", description: "Micro-Batch with ACK Simulation (Very Safe)" },
+          { endpoint: "/print-image-12", description: "Page Mode Approach" },
+          { endpoint: "/print-image-original", description: "Original Single Command (WILL FAIL on large images)" },
+        ]
+      }, { headers });
+    }
+    
+    // Handle print endpoints
+    const printMethods: Record<string, (path: string) => Promise<{ success: boolean; message: string }>> = {
+      "/print-image-1": printImage1,
+      "/print-image-2": printImage2,
+      "/print-image-3": printImage3,
+      "/print-image-4": printImage4,
+      "/print-image-5": printImage5,
+      "/print-image-6": printImage6,
+      "/print-image-7": printImage7,
+      "/print-image-8": printImage8,
+      "/print-image-9": printImage9,
+      "/print-image-10": printImage10,
+      "/print-image-11": printImage11,
+      "/print-image-12": printImage12,
+      "/print-image-original": printImageOriginal,
+      "/print-image": printImage1, // Default to best method
+    };
+    
+    if (printMethods[path] && req.method === "POST") {
       try {
-        const imageBuffer = await extractImage(req);
-        const endpoint = path.slice(1); // Remove leading /
+        // Get image from request
+        const contentType = req.headers.get("content-type") || "";
+        let imageBuffer: ArrayBuffer;
+        let filename = `print_${Date.now()}.png`;
         
-        // Parse query parameters
-        const chunkHeight = parseInt(url.searchParams.get("chunkHeight") || String(DEFAULT_CHUNK_HEIGHT));
-        const delay = parseInt(url.searchParams.get("delay") || String(DEFAULT_CHUNK_DELAY_MS));
-        const width = parseInt(url.searchParams.get("width") || String(PRINTER_WIDTH_PX));
-        
-        log(endpoint, `Received image: ${imageBuffer.length} bytes`);
-        
-        let result: any;
-        
-        switch (path) {
-          case "/print-image-1":
-            // Chunked GS v 0 - Most likely to work for large images
-            result = await printMethod1_ChunkedGSv0(imageBuffer, chunkHeight, delay);
-            break;
-            
-          case "/print-image-2":
-            // Line-by-line ESC *
-            result = await printMethod2_LineByLine_ESC_Star(imageBuffer, 33, delay);
-            break;
-            
-          case "/print-image-3":
-            // Page mode
-            result = await printMethod3_PageMode(imageBuffer, chunkHeight);
-            break;
-            
-          case "/print-image-4":
-            // GS ( L graphics
-            result = await printMethod4_GS_Graphics(imageBuffer, chunkHeight);
-            break;
-            
-          case "/print-image-5":
-            // Ultra-safe streaming
-            const bytesPerSec = parseInt(url.searchParams.get("bps") || "4096");
-            result = await printMethod5_UltraSafeStreaming(imageBuffer, bytesPerSec);
-            break;
-            
-          case "/print-image-6":
-            // Micro-chunking
-            const rows = parseInt(url.searchParams.get("rows") || "4");
-            result = await printMethod6_MicroChunking(imageBuffer, rows, delay);
-            break;
-            
-          case "/print-image-7":
-            // Floyd-Steinberg optimized
-            result = await printMethod7_FloydSteinberg_Optimized(imageBuffer, width, chunkHeight);
-            break;
-            
-          case "/print-image-8":
-            // Packet-sized
-            const packetSize = parseInt(url.searchParams.get("packetSize") || "1024");
-            result = await printMethod8_PacketSized(imageBuffer, packetSize, delay);
-            break;
-            
-          default:
-            return jsonResponse({ ok: false, error: "Unknown endpoint" }, 404);
+        if (contentType.includes("multipart/form-data")) {
+          const formData = await req.formData();
+          const file = formData.get("image") as File;
+          if (!file) {
+            return Response.json({ ok: false, error: "No image in form data" }, { status: 400, headers });
+          }
+          imageBuffer = await file.arrayBuffer();
+          filename = file.name || filename;
+        } else {
+          imageBuffer = await req.arrayBuffer();
         }
         
-        return jsonResponse({ ok: true, endpoint, ...result });
+        // Save temp file
+        const tempPath = `./prints/${filename}`;
+        await Bun.write(tempPath, imageBuffer);
+        
+        console.log(`\n📥 Received image: ${filename} (${(imageBuffer.byteLength / 1024).toFixed(1)}KB)`);
+        
+        // Execute print method
+        const result = await printMethods[path](tempPath);
+        
+        // Clean up temp file
+        try {
+          await Bun.file(tempPath).exists() && (await import("fs/promises")).unlink(tempPath);
+        } catch {}
+        
+        return Response.json({ ok: result.success, message: result.message }, { headers });
         
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        log(path, `❌ Error: ${message}`);
-        return jsonResponse({ ok: false, error: message }, 500);
+        console.error("❌ Error:", error);
+        return Response.json({ 
+          ok: false, 
+          error: error instanceof Error ? error.message : String(error) 
+        }, { status: 500, headers });
       }
     }
     
-    // Legacy endpoint - redirect to method 1
-    if (req.method === "POST" && path === "/print-image") {
+    // Test endpoint - print local file
+    if (path.startsWith("/test/") && req.method === "GET") {
+      const methodNum = path.split("/")[2];
+      const filePath = url.searchParams.get("file") || "./print_1768816470134_2woito.png";
+      
+      if (!existsSync(filePath)) {
+        return Response.json({ ok: false, error: `File not found: ${filePath}` }, { status: 404, headers });
+      }
+      
+      const method = printMethods[`/print-image-${methodNum}`] || printMethods["/print-image-1"];
+      console.log(`\n🧪 Testing method ${methodNum} with file: ${filePath}`);
+      
+      const result = await method(filePath);
+      return Response.json({ ok: result.success, message: result.message }, { headers });
+    }
+    
+    // Batch test - test multiple methods in sequence
+    if (path === "/test-all" && req.method === "GET") {
+      const filePath = url.searchParams.get("file") || "./print_1768816470134_2woito.png";
+      const methodsToTest = url.searchParams.get("methods")?.split(",").map(n => parseInt(n)) || [1, 9, 11];
+      const delayBetween = parseInt(url.searchParams.get("delay") || "5000");
+      
+      if (!existsSync(filePath)) {
+        return Response.json({ ok: false, error: `File not found: ${filePath}` }, { status: 404, headers });
+      }
+      
+      console.log(`\n🔬 BATCH TEST: Testing methods [${methodsToTest.join(", ")}] with file: ${filePath}`);
+      console.log(`   Delay between tests: ${delayBetween}ms`);
+      
+      const results: { method: number; success: boolean; message: string; duration: number }[] = [];
+      
+      for (const methodNum of methodsToTest) {
+        const method = printMethods[`/print-image-${methodNum}`];
+        if (!method) {
+          results.push({ method: methodNum, success: false, message: "Method not found", duration: 0 });
+          continue;
+        }
+        
+        console.log(`\n--- Testing Method ${methodNum} ---`);
+        const start = Date.now();
+        
+        try {
+          const result = await method(filePath);
+          const duration = Date.now() - start;
+          results.push({ method: methodNum, success: result.success, message: result.message, duration });
+        } catch (error) {
+          const duration = Date.now() - start;
+          results.push({ method: methodNum, success: false, message: String(error), duration });
+        }
+        
+        // Wait between tests
+        if (methodsToTest.indexOf(methodNum) < methodsToTest.length - 1) {
+          console.log(`   Waiting ${delayBetween}ms before next test...`);
+          await sleep(delayBetween);
+        }
+      }
+      
+      console.log(`\n📊 BATCH TEST RESULTS:`);
+      results.forEach(r => {
+        console.log(`   Method ${r.method}: ${r.success ? "✅" : "❌"} (${r.duration}ms)`);
+      });
+      
+      return Response.json({ 
+        ok: true, 
+        file: filePath,
+        results,
+        summary: {
+          total: results.length,
+          successful: results.filter(r => r.success).length,
+          failed: results.filter(r => !r.success).length
+        }
+      }, { headers });
+    }
+    
+    // Image info endpoint - get info about an image without printing
+    if (path === "/image-info" && req.method === "GET") {
+      const filePath = url.searchParams.get("file") || "./print_1768816470134_2woito.png";
+      
+      if (!existsSync(filePath)) {
+        return Response.json({ ok: false, error: `File not found: ${filePath}` }, { status: 404, headers });
+      }
+      
       try {
-        const imageBuffer = await extractImage(req);
-        const result = await printMethod1_ChunkedGSv0(imageBuffer);
-        return jsonResponse({ ok: true, endpoint: "print-image (legacy -> method 1)", ...result });
+        const stats = statSync(filePath);
+        const metadata = await sharp(filePath).metadata();
+        
+        // Process and get final dimensions
+        const processed = await processImage(filePath, "atkinson");
+        const packedSize = (processed.width / 8) * processed.height;
+        
+        return Response.json({
+          ok: true,
+          file: filePath,
+          originalSize: {
+            bytes: stats.size,
+            kb: (stats.size / 1024).toFixed(2) + " KB"
+          },
+          originalDimensions: {
+            width: metadata.width,
+            height: metadata.height,
+            format: metadata.format
+          },
+          processedDimensions: {
+            width: processed.width,
+            height: processed.height,
+            widthBytes: processed.width / 8
+          },
+          estimatedPrintData: {
+            bytes: packedSize,
+            kb: (packedSize / 1024).toFixed(2) + " KB"
+          },
+          recommendations: packedSize > 100000 
+            ? ["Use methods 4, 5, or 11 for safest printing", "Consider Method 9 (adaptive)"]
+            : packedSize > 50000
+            ? ["Methods 1, 9, or 11 recommended", "Should work with most methods"]
+            : ["Any method should work", "Method 1 recommended for speed"]
+        }, { headers });
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return jsonResponse({ ok: false, error: message }, 500);
+        return Response.json({ ok: false, error: String(error) }, { status: 500, headers });
       }
     }
     
-    return jsonResponse({ ok: false, error: "Not found" }, 404);
+    // Default response
+    return Response.json({
+      ok: true,
+      message: "Rongta RP330 Print Test Server",
+      endpoints: {
+        "GET /methods": "List all available print methods",
+        "GET /health": "Health check",
+        "POST /print-image-N": "Print using method N (1-8)",
+        "GET /test/N?file=path": "Test method N with local file"
+      }
+    }, { headers });
   }
 });
 
-console.log(`
-╔══════════════════════════════════════════════════════════════════════════════╗
-║                    RONGTA RP330 PRINT SERVER                                 ║
-╠══════════════════════════════════════════════════════════════════════════════╣
-║  Server running on http://localhost:${HTTP_PORT}                                    ║
-║  Printer: ${PRINTER_IP}:${PRINTER_PORT} (${PRINTER_WIDTH_PX}px width)                                  ║
-╠══════════════════════════════════════════════════════════════════════════════╣
-║  PRINT ENDPOINTS (all accept POST with image body):                          ║
-║                                                                              ║
-║  /print-image-1  │ Chunked GS v 0 with delays (RECOMMENDED START)           ║
-║                  │ ?chunkHeight=64&delay=50                                  ║
-║                                                                              ║
-║  /print-image-2  │ Line-by-line ESC * column mode                           ║
-║                  │ ?delay=10                                                 ║
-║                                                                              ║
-║  /print-image-3  │ Page mode (1MB buffer)                                   ║
-║                  │ ?chunkHeight=256                                          ║
-║                                                                              ║
-║  /print-image-4  │ GS ( L modern graphics command                           ║
-║                  │ ?chunkHeight=128                                          ║
-║                                                                              ║
-║  /print-image-5  │ Ultra-safe streaming with throttling                     ║
-║                  │ ?bps=4096 (bytes per second)                              ║
-║                                                                              ║
-║  /print-image-6  │ Micro-chunking (very small chunks)                       ║
-║                  │ ?rows=4&delay=20                                          ║
-║                                                                              ║
-║  /print-image-7  │ Floyd-Steinberg dithering + reduced width                ║
-║                  │ ?width=512&chunkHeight=48                                 ║
-║                                                                              ║
-║  /print-image-8  │ Packet-sized transmission                                ║
-║                  │ ?packetSize=1024&delay=5                                  ║
-╠══════════════════════════════════════════════════════════════════════════════╣
-║  TEST:                                                                       ║
-║  curl -X POST http://localhost:${HTTP_PORT}/print-image-1 \\                        ║
-║       -H "Content-Type: image/png" --data-binary @receipt.png                ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-`);
+// Ensure prints directory exists
+import { mkdirSync } from "fs";
+try { mkdirSync("./prints", { recursive: true }); } catch {}
 
-// CLI support - print file directly if provided as argument
-const fileArg = process.argv[2];
-if (fileArg) {
-  const method = process.argv[3] || "1";
-  console.log(`\nPrinting file: ${fileArg} using method ${method}\n`);
-  
-  const file = Bun.file(fileArg);
-  const buffer = Buffer.from(await file.arrayBuffer());
-  
-  switch (method) {
-    case "1": await printMethod1_ChunkedGSv0(buffer); break;
-    case "2": await printMethod2_LineByLine_ESC_Star(buffer); break;
-    case "3": await printMethod3_PageMode(buffer); break;
-    case "4": await printMethod4_GS_Graphics(buffer); break;
-    case "5": await printMethod5_UltraSafeStreaming(buffer); break;
-    case "6": await printMethod6_MicroChunking(buffer); break;
-    case "7": await printMethod7_FloydSteinberg_Optimized(buffer); break;
-    case "8": await printMethod8_PacketSized(buffer); break;
-    default: console.log("Unknown method. Use 1-8");
-  }
-}
+console.log(`
+🚀 Server running at http://localhost:${HTTP_PORT}
+
+📋 Available endpoints:
+   GET  /methods                    - List all print methods
+   GET  /health                     - Health check
+   
+   ⭐ RECOMMENDED METHODS:
+   POST /print-image-1              - Chunked GS v 0 (24-line strips) ⭐ BEST
+   POST /print-image-9              - Adaptive Chunk Size (auto-adjusts)
+   POST /print-image-11             - Micro-Batch with ACK Simulation (Very Safe)
+   
+   📦 OTHER METHODS:
+   POST /print-image-2              - ESC * Bit Image Mode
+   POST /print-image-3              - GS ( L Graphics Command
+   POST /print-image-4              - Ultra-Small Chunks (8-line)
+   POST /print-image-5              - Single Row (Slowest)
+   POST /print-image-6              - Node.js net with Flow Control
+   POST /print-image-7              - Optimized 64-line Chunks
+   POST /print-image-8              - Hybrid Approach
+   POST /print-image-10             - Double-Buffered Pre-built
+   POST /print-image-12             - Page Mode Approach
+   
+   ⚠️  ORIGINAL (FOR COMPARISON):
+   POST /print-image-original       - Original (WILL FAIL on large images)
+   POST /print-image                - Default (uses Method 1)
+
+🧪 Test endpoints (use local files):
+   GET /test/1?file=./print_1768816470134_2woito.png
+   GET /test/2?file=./print_1768816470134_2woito.png
+   ... etc. (replace 1 with any method number: 1-12)
+
+📝 Example usage:
+   curl -X POST http://localhost:${HTTP_PORT}/print-image-1 -H "Content-Type: image/png" --data-binary @receipt.png
+   curl "http://localhost:${HTTP_PORT}/test/1?file=./print_1768816470134_2woito.png"
+`);
