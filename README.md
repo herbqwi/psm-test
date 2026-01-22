@@ -1,391 +1,268 @@
-# Bun Print Server for Raspberry Pi
+# ESC/POS Print Server - Multiple Strategies for Rongta RP-330
 
-A high-performance print server that runs on a Raspberry Pi to handle print jobs from multiple tablet devices over the local network. The server receives images via HTTP, converts them to ESC/POS raster format, and sends them to thermal printers via TCP.
+This server provides **7 different printing strategies** for testing and finding the best approach to print large images on ESC/POS thermal printers like the **Rongta RP-330**.
 
-## Features
+## The Problem
 
-- **Automatic Printer Discovery**: Scans network on startup to find thermal printers
-- **MAC Address Tracking**: Printers are identified by MAC address, so IP changes are handled automatically
-- **Name-Based Access**: Reference printers by friendly names (e.g., `kitchen`, `printer_1`) instead of IPs
-- **Fast Image Processing**: Uses `sharp` for efficient image manipulation
-- **Persistent Queue**: SQLite-based job queue survives server restarts
-- **Retry Logic**: Failed jobs retry up to 3 times with exponential backoff
-- **CORS Enabled**: Works with tablet apps and web clients
+When printing large receipt images (>100KB) to ESC/POS printers, common issues include:
+- **Buffer overflow**: Printer can't keep up with data transmission
+- **Partial prints**: Image cuts off partway through
+- **Corrupted output**: Garbled or missing sections
+- **Timing issues**: Connection closes before print completes
 
-## Tech Stack
+## The Solution
 
-- **Runtime**: [Bun](https://bun.sh) (latest)
-- **Image Processing**: [sharp](https://sharp.pixelplumbing.com/)
-- **Database**: SQLite via `bun:sqlite`
-- **Printer Communication**: TCP sockets via `Bun.connect()` (port 9100)
+We've implemented **7 different strategies**, each using a different approach to handle these issues. Test each one to find what works best for your printer.
 
-## Installation
+## Printer Specifications (Rongta RP-330)
 
-### Prerequisites
+| Specification | Value |
+|--------------|-------|
+| Print width | 72mm (576 dots at 203 DPI) |
+| Resolution | 203 DPI (8 dots/mm) |
+| Buffer size | 1MB (page mode) |
+| Connection | USB, Serial, Ethernet |
+| Dot density | 576 or 384 dots/line |
 
-- Raspberry Pi with Raspbian/Raspberry Pi OS
-- Network-connected thermal printer(s) supporting ESC/POS over TCP port 9100
-
-### Install Bun
+## Quick Start
 
 ```bash
-curl -fsSL https://bun.sh/install | bash
-source ~/.bashrc
-```
-
-### Setup Project
-
-```bash
-# Clone or copy the project
-cd print-server
-
 # Install dependencies
 bun install
 
-# Run the server
-bun run src/index.ts
+# Start the HTTP server
+bun run start
+
+# Or test a specific strategy directly
+bun run src/test-print.ts 1 ./print_1768816470134_2woito.png
 ```
 
-On startup, the server will:
-1. Scan the network (192.168.1.0/24) for devices on port 9100
-2. Get MAC addresses via ARP lookup
-3. Register new printers with auto-generated names (`printer_1`, `printer_2`, etc.)
-4. Display a table of discovered printers
+## Strategies Overview
 
-## API Endpoints
+| # | Strategy | Description | Best For |
+|---|----------|-------------|----------|
+| **1** | Chunked GS v 0 | Splits image into horizontal strips | Large images, reliable |
+| **1a** | Chunked GS v 0 (Alt) | Single command, chunked transmission | Moderate images |
+| **2** | ESC * Bit Image | Line-by-line printing (24-dot bands) | Maximum compatibility |
+| **3** | escpos Library | Uses mature npm library | Easy integration |
+| **3a** | escpos Manual | Library with manual bitmap | More control |
+| **4** | Custom Encoder | Custom encoder with dithering options | Fine-tuned control |
+| **5** | Row-by-Row | Aggressive flow control (64-row batches) | Large images |
+| **5u** | Ultra Conservative | Single row at a time | Problem printers |
+| **6** | Downloaded Graphics | GS ( L - stores in printer memory | Advanced printers |
+| **7** | Micro-Chunked | Very small chunks (32 rows) | Troublesome connections |
 
-### Printer Management
+## HTTP API
 
-#### GET /printers
+### Endpoints
 
-List all registered printers.
+```
+POST /print-image-1   - Chunked GS v 0 (strips)
+POST /print-image-1a  - Chunked GS v 0 (single command)
+POST /print-image-2   - ESC * bit image (line by line)
+POST /print-image-3   - escpos npm library
+POST /print-image-3a  - escpos with manual bitmap
+POST /print-image-4   - Custom encoder with dithering
+POST /print-image-5   - Row-by-row (64-row batches)
+POST /print-image-5u  - Ultra-conservative (single row)
+POST /print-image-6   - Downloaded graphics (GS ( L)
+POST /print-image-7   - Column format / Micro-chunked
 
-**Response:**
-```json
-{
-  "ok": true,
-  "count": 2,
-  "printers": [
-    {
-      "name": "printer_1",
-      "ip": "192.168.1.50",
-      "mac": "AA:BB:CC:DD:EE:01",
-      "port": 9100,
-      "width": 384,
-      "status": "online",
-      "lastSeen": 1234567890
-    }
-  ]
-}
+GET  /health          - Server health check
+GET  /info/:filename  - Get image info
 ```
 
-#### GET /printers/{name}
+### Usage
 
-Get details for a specific printer.
-
-**Example:**
 ```bash
-curl "http://localhost:3006/printers/printer_1"
-```
-
-#### PUT /printers/{name}
-
-Rename a printer.
-
-**Request Body:**
-```json
-{ "name": "kitchen" }
-```
-
-**Example:**
-```bash
-curl -X PUT "http://localhost:3006/printers/printer_1" \
+# With JSON body
+curl -X POST http://localhost:3000/print-image-1 \
   -H "Content-Type: application/json" \
-  -d '{"name": "kitchen"}'
+  -d '{"imagePath": "./print_1768816470134_2woito.png"}'
+
+# With form data
+curl -X POST http://localhost:3000/print-image-1 \
+  -F "imagePath=./print_1768816470134_2woito.png"
+
+# Health check
+curl http://localhost:3000/health
 ```
 
-#### GET /scan-printers
+### Response
 
-Trigger a network scan to discover new printers or update IPs.
-
-**Response:**
 ```json
 {
-  "ok": true,
-  "totalScanned": 254,
-  "devicesFound": 2,
-  "newPrinters": 1,
-  "updatedPrinters": 0,
-  "scanTimeMs": 15234,
-  "printers": [...]
+  "success": true,
+  "strategy": "1-chunked-gsv0",
+  "duration": 3542,
+  "imageInfo": {
+    "width": 576,
+    "height": 1200,
+    "fileSize": 125000
+  },
+  "stripCount": 5,
+  "totalBytes": 87264
 }
 ```
 
-### Print Operations
+## Command Line Testing
 
-#### POST /print-image
-
-Queue an image for printing.
-
-**Request:**
-- Method: `POST`
-- Content-Type: `image/png`, `image/jpeg`, or `multipart/form-data`
-- Query param: `printer` - Printer name (e.g., `printer_1`, `kitchen`)
-- Body: Image data (binary or FormData with `image` field)
-
-**Response:**
-```json
-{ "ok": true, "jobId": "uuid-string" }
-```
-
-**Examples:**
 ```bash
-# Binary body (recommended)
-curl -X POST "http://localhost:3006/print-image?printer=printer_1" \
-  -H "Content-Type: image/png" \
-  --data-binary @receipt.png
+# Test strategy 1
+bun run src/test-print.ts 1
 
-# Form data
-curl -X POST "http://localhost:3006/print-image?printer=kitchen" \
-  -F "image=@receipt.png"
-```
+# Test strategy 5 with custom image
+bun run src/test-print.ts 5 ./my-receipt.png
 
-### Printer Commands
+# Test ALL strategies sequentially
+bun run src/test-print.ts all ./print_1768816470134_2woito.png
 
-All commands use the `printer` query parameter with the printer's **name** (not IP).
-
-#### GET /beep
-
-Make the printer beep.
-
-**Query params:**
-- `printer` (required): Printer name
-- `count` (optional): Number of beeps (1-9, default: 1)
-- `duration` (optional): Beep duration in 100ms units (1-9, default: 3)
-
-**Example:**
-```bash
-curl "http://localhost:3006/beep?printer=printer_1&count=3&duration=3"
-```
-
-#### GET /feed
-
-Feed paper.
-
-**Query params:**
-- `printer` (required): Printer name
-- `lines` (optional): Number of lines to feed (default: 3)
-
-**Example:**
-```bash
-curl "http://localhost:3006/feed?printer=kitchen&lines=5"
-```
-
-#### GET /cut
-
-Cut the paper.
-
-**Example:**
-```bash
-curl "http://localhost:3006/cut?printer=printer_1"
-```
-
-#### GET /drawer
-
-Open the cash drawer.
-
-**Example:**
-```bash
-curl "http://localhost:3006/drawer?printer=printer_1"
-```
-
-### Status
-
-#### GET /status
-
-Get server and queue status.
-
-**Response:**
-```json
-{
-  "ok": true,
-  "status": "running",
-  "queueLength": 5,
-  "processingCount": 1,
-  "printers": [
-    { "name": "printer_1", "ip": "192.168.1.50", "mac": "AA:BB:CC:DD:EE:01", "status": "online" }
-  ]
-}
-```
-
-#### GET /health
-
-Health check endpoint.
-
-**Response:**
-```json
-{ "ok": true, "status": "healthy" }
+# Show help
+bun run src/test-print.ts --help
 ```
 
 ## Configuration
 
 ### Environment Variables
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `PORT` | `3006` | HTTP server port |
-| `NETWORK_BASE` | `192.168.1` | Network base for printer discovery |
-
-### Printer Width
-
-The default print width is 384 pixels (58mm paper). Printer width is stored per-printer in the database.
-
-- 58mm paper: 384 pixels
-- 80mm paper: 576 pixels
-- 80mm HD: 640 pixels
-
-## How Printer Discovery Works
-
-1. **Network Scan**: On startup, the server scans all IPs in the configured network range (default: 192.168.1.1-254) on port 9100.
-
-2. **MAC Address Lookup**: For each responding device, the server retrieves the MAC address via ARP lookup.
-
-3. **Database Registration**: 
-   - New MAC addresses get a new printer entry with auto-generated name
-   - Known MAC addresses with changed IPs get their IP updated
-   - All found printers are marked as "online"
-
-4. **Persistent Identification**: Since printers are tracked by MAC address, they keep their assigned names even if their IP changes (e.g., after DHCP renewal).
-
-## Mobile App Integration
-
-Example code for React Native / Expo:
-
-```javascript
-const printImage = async (fileUri, printerName) => {
-  const form = new FormData();
-  const file = {
-    uri: fileUri,
-    type: 'image/png',
-    name: 'receipt.png'
-  };
-  form.append('image', file);
-
-  const response = await fetch(
-    `http://192.168.1.50:3006/print-image?printer=${encodeURIComponent(printerName)}`,
-    { method: 'POST', body: form }
-  );
-  
-  return response.json();
-};
-
-// Usage with printer name
-await printImage(receiptUri, 'kitchen');
+```bash
+PRINTER_IP=192.168.1.30    # Printer IP address (default: 192.168.1.30)
+PRINTER_PORT=9100          # Printer port (default: 9100)
 ```
 
-## Running as a Service
-
-Create a systemd service file:
+### Example
 
 ```bash
-sudo nano /etc/systemd/system/print-server.service
+PRINTER_IP=192.168.1.100 bun run start
+PRINTER_IP=192.168.1.100 bun run src/test-print.ts 1
 ```
 
-```ini
-[Unit]
-Description=Bun Print Server
-After=network.target
+## Strategy Details
 
-[Service]
-Type=simple
-User=pi
-WorkingDirectory=/home/pi/print-server
-ExecStart=/home/pi/.bun/bin/bun run src/index.ts
-Restart=on-failure
-RestartSec=10
-Environment=NETWORK_BASE=192.168.1
+### Strategy 1: Chunked GS v 0 (Recommended Start)
 
-[Install]
-WantedBy=multi-user.target
-```
+Splits the image into horizontal strips (default 256 rows) and sends each with its own GS v 0 command. Adds delays between strips to prevent buffer overflow.
 
-Enable and start:
+**Parameters:**
+- `stripHeight`: 256 (rows per strip)
+- `delayBetweenStrips`: 100ms
+- `chunkSize`: 4096 bytes
 
-```bash
-sudo systemctl enable print-server
-sudo systemctl start print-server
-sudo systemctl status print-server
-```
+### Strategy 2: ESC * Bit Image
 
-View logs:
+Uses the classic ESC * command to print in 24-dot high bands. Very compatible but slower.
 
-```bash
-journalctl -u print-server -f
-```
+**Parameters:**
+- `mode`: "24-dot-single" (or "8-dot-single", "8-dot-double", "24-dot-double")
+- `delayPerBand`: 20ms
 
-## Project Structure
+### Strategy 3: escpos Library
 
-```
-print-server/
-├── src/
-│   ├── index.ts           # Main server entry point
-│   ├── routes/
-│   │   ├── print.ts       # /print-image handler
-│   │   └── commands.ts    # Command and printer management handlers
-│   ├── services/
-│   │   ├── queue.ts       # Job queue management
-│   │   ├── printer.ts     # TCP communication with printers
-│   │   ├── escpos.ts      # ESC/POS command generation
-│   │   ├── scanner.ts     # Network port scanner
-│   │   ├── arp.ts         # ARP/MAC address lookup
-│   │   └── discovery.ts   # Printer discovery orchestration
-│   ├── utils/
-│   │   └── image.ts       # Image to raster conversion
-│   └── db/
-│       └── index.ts       # SQLite database setup
-├── prints/                # Temporary image storage
-├── data/                  # SQLite database
-├── package.json
-├── tsconfig.json
-└── README.md
-```
+Uses the popular `escpos` npm library which handles many printer quirks internally.
+
+**Parameters:**
+- `density`: "d24" (or "s8", "d8", "s24")
+
+### Strategy 4: Custom Encoder
+
+Full control over encoding with multiple dithering options.
+
+**Parameters:**
+- `ditheringMethod`: "atkinson" (or "floyd-steinberg", "bayer", "threshold")
+- `chunkSize`: 2048 bytes
+- `delayBetweenChunks`: 15ms
+
+### Strategy 5: Row-by-Row
+
+Sends image in batches of rows with configurable delays.
+
+**Parameters:**
+- `rowBatchSize`: 64 rows (or 1 for ultra-conservative)
+- `delayPerBatch`: 50ms
+
+### Strategy 6: Downloaded Graphics
+
+Uses GS ( L to store graphics in printer memory before printing. Separates data transfer from printing.
+
+**Note:** May not be supported on all printers.
+
+### Strategy 7: Micro-Chunked
+
+Sends very small chunks (32 rows) for maximum compatibility with problematic connections.
 
 ## Troubleshooting
 
-### No printers discovered
+### Image cuts off partway
 
-1. Ensure printers are on the same network (192.168.1.x by default)
-2. Check that printers are powered on and connected
-3. Verify port 9100 is accessible:
-   ```bash
-   nc -zv 192.168.1.100 9100
-   ```
-4. Try manual scan:
-   ```bash
-   curl "http://localhost:3006/scan-printers"
-   ```
+1. Try **Strategy 5** (row-by-row) with increased delays
+2. Try **Strategy 5u** (ultra-conservative)
+3. Reduce `stripHeight` in Strategy 1
 
-### Printer not found error
+### Garbled output
 
-The printer name doesn't exist in the database. Check available printers:
-```bash
-curl "http://localhost:3006/printers"
+1. Check image width is exactly 576 pixels
+2. Try different dithering methods in Strategy 4
+3. Ensure printer is initialized (ESC @)
+
+### Connection issues
+
+1. Verify printer IP and port
+2. Check network connectivity: `ping 192.168.1.30`
+3. Try longer timeout values
+
+### Slow printing
+
+1. Use Strategy 1 or 4 with larger chunk sizes
+2. Reduce delays if printer can handle it
+3. Check network speed
+
+## Technical Details
+
+### ESC/POS Commands Used
+
+| Command | Description |
+|---------|-------------|
+| `ESC @` | Initialize printer |
+| `GS v 0` | Print raster bit image |
+| `ESC *` | Print bit image (column format) |
+| `GS ( L` | Define/print downloaded graphics |
+| `GS * / GS /` | Define/print downloadable bit image |
+| `ESC d` | Feed n lines |
+| `GS V` | Cut paper |
+
+### Image Processing
+
+1. **Resize**: Scale to 576 pixels wide (72mm at 203 DPI)
+2. **Grayscale**: Convert to grayscale
+3. **Sharpen**: Apply sharpening for clarity
+4. **Gamma correction**: Adjust for thermal printing
+5. **Dithering**: Convert to 1-bit using Atkinson/Floyd-Steinberg
+6. **Bit packing**: Pack 8 pixels per byte
+
+## Files Structure
+
+```
+src/
+├── index.ts                          # HTTP server
+├── test-print.ts                     # Command-line test script
+├── utils/
+│   ├── image-processing.ts           # Image processing utilities
+│   └── printer-connection.ts         # Printer connection utilities
+└── strategies/
+    ├── strategy-1-chunked-gsv0.ts    # Chunked GS v 0
+    ├── strategy-2-esc-star.ts        # ESC * bit image
+    ├── strategy-3-escpos-lib.ts      # escpos library
+    ├── strategy-4-esc-pos-encoder.ts # Custom encoder
+    ├── strategy-5-row-by-row.ts      # Row-by-row
+    ├── strategy-6-downloaded-graphics.ts # Downloaded graphics
+    └── strategy-7-column-format.ts   # Column format
 ```
 
-### MAC address not detected
+## Dependencies
 
-The ARP cache may not have the printer's MAC. The server will ping devices to populate the ARP cache, but this may fail on some networks. Ensure the printer has been recently communicated with.
-
-### Images printing inverted
-
-Adjust the threshold in `src/utils/image.ts`. Lower values make images darker:
-```typescript
-await imageToEscPosRaster(buffer, 384, 100); // threshold = 100
-```
-
-### Queue jobs not processing
-
-Check server logs and ensure the queue processor is running. Restart the server if needed.
+- `sharp`: Image processing
+- `escpos` + `escpos-network`: ESC/POS library
+- `bun`: Runtime
 
 ## License
 
